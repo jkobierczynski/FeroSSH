@@ -4,7 +4,7 @@ This file records how FeroSSH was built. It covers the roadmap milestones that l
 
 > **Kept up to date with each release.** The pull request that bumps the version and adds a new tag's release notes also adds that release here: a row in [Releases at a glance](#releases-at-a-glance), a row under [Releases](#releases) listing the pull requests it covers, and a line under the matching area in [After 1.0, by area](#after-10-by-area) for anything new. See [Updating this file](#updating-this-file).
 
-Dates are the day a pull request was merged, in Central European time. Pull request numbers link to GitHub. Last updated for **v1.6.0** (24 November 2026).
+Dates are the day a pull request was merged, in Central European time. Pull request numbers link to GitHub. Last updated for **v1.6.1** (29 November 2026).
 
 ## Contents
 
@@ -37,6 +37,7 @@ Dates are the day a pull request was merged, in Central European time. Pull requ
 | [v1.5.0](docs/releases/v1.5.0.md) | 2026-11-19 | Coding agents on remote hosts, images in the terminal, tinted window colours and custom themes |
 | [v1.5.1](docs/releases/v1.5.1.md) | 2026-11-20 | Known hosts manager, SSHFP, UpdateHostKeys, escape sequences, SOCKS on the server, Unix-socket and tunnel-only forwards, ssh:// links, font ligatures |
 | [v1.6.0](docs/releases/v1.6.0.md) | 2026-11-24 | Fleet management: tags, bulk edits, credentials, security and theme rules, Hosts and connection log, signed team library, machine policy; shared tmux sessions; GitHub Dark default |
+| [v1.6.1](docs/releases/v1.6.1.md) | 2026-11-29 | Shell integration (OSC 133), coding agents in WSL and on Windows, a git worktree per agent, tmux reattach and multi-client fixes, kitty image placeholders |
 
 ## How FeroSSH is built
 
@@ -199,6 +200,11 @@ After milestone 7, the maintainer asked which features network engineers and pen
 - Desktop notifications when a pane wants attention: OSC 9, 777 and 99, the bell, or quiet after work [#232](https://github.com/jkobierczynski/FeroSSH/pull/232). They are notification-area balloons rather than Windows toasts, because toasts need an installed app identity and FeroSSH is one portable exe.
 - **Images in the terminal**: Sixel, the kitty graphics protocol and iTerm2 inline images [#240](https://github.com/jkobierczynski/FeroSSH/pull/240), with fixes from a second review [#243](https://github.com/jkobierczynski/FeroSSH/pull/243). FeroSSH has its own small decoders in a new crate with no `unsafe` instead of an image library, to keep the exe small, and it is off by default because every picture is host data to decode. A host can never make it read a local file.
 - Shared tmux sessions: share, join read-only, stop sharing [#252](https://github.com/jkobierczynski/FeroSSH/pull/252). tmux before 3.9 lets a "read-only" client send commands through control mode, so on older tmux FeroSSH shares with other accounts only when the owner chooses to let them type. Closing a tab or pane that another tmux client also shows asks first, and by default detaches instead of killing the panes for everyone [#281](https://github.com/jkobierczynski/FeroSSH/pull/281).
+- Shell integration with OSC 133 prompt marks: jump between commands, select or copy a command's output, a red bar beside failed commands and a notification when a long command ends [#291](https://github.com/jkobierczynski/FeroSSH/pull/291). Local PowerShell gets the hook from FeroSSH itself, after the user's profile, with `--check-conpty` to test whether Windows' console layer passes the marks through [#293](https://github.com/jkobierczynski/FeroSSH/pull/293).
+- Back to the last pane, and back to the last pane and paste, with no default keys (give them one in Settings > Key bindings) and `@pane last` for scripts [#290](https://github.com/jkobierczynski/FeroSSH/pull/290).
+- Connect to all in one tab as a grid, optionally with broadcast input, Send all keys to the host for Zellij or tmux run by hand, `COLORTERM=truecolor`, tmux flow control (`pause-after`) and an offer of the host's other tmux sessions on the first attach [#297](https://github.com/jkobierczynski/FeroSSH/pull/297).
+- tmux reattach restores full-screen programs (the alternate screen was captured the wrong way round) and pastes go through tmux so it brackets them only when the program asked [#298](https://github.com/jkobierczynski/FeroSSH/pull/298). A second FeroSSH on the same session follows the first one's tabs and splits through the layout it writes to tmux, linked windows close only in this session, and zoom follows other clients [#299](https://github.com/jkobierczynski/FeroSSH/pull/299). Tabs follow window names given in tmux, and a pane whose restore overflowed is drawn again [#300](https://github.com/jkobierczynski/FeroSSH/pull/300).
+- Kitty Unicode placeholders, the pane's pixel size sent to the server (IPC protocol 26), the `CSI 16 t` reply, smoother scaling and Ctrl+click to open a picture full size, from getting the Hermes agent's TUI to show images [#301](https://github.com/jkobierczynski/FeroSSH/pull/301). The full-size picture is a new PNG of the decoded pixels, so the host's own file never reaches the picture viewer.
 
 ### Windows, menus and looks
 
@@ -235,6 +241,8 @@ The maintainer asked what would make FeroSSH good for coding agents such as Clau
 - The Production guard covers starting agents and pasting into their panes, and an optional sealed audit trail of every agent pane [#237](https://github.com/jkobierczynski/FeroSSH/pull/237).
 - An agent dashboard in the Session manager, waiting agents first, with each agent's last line read from its screen [#238](https://github.com/jkobierczynski/FeroSSH/pull/238), and yes-or-no answers from the notification [#239](https://github.com/jkobierczynski/FeroSSH/pull/239). Notification balloons have no buttons, so the click opens a dialog, and the answer is typed only if the same question is still showing.
 - A side-by-side git diff of what an agent changed, in a tab [#242](https://github.com/jkobierczynski/FeroSSH/pull/242). Git runs from a fixed script on its own channel, the folder goes in on stdin, and the output is shown as plain text only.
+- A git worktree and branch per agent, so several agents can work on one repository [#292](https://github.com/jkobierczynski/FeroSSH/pull/292). git runs from a fixed script with the folder and branch on its input, and an unmerged branch is never deleted.
+- Agents in WSL (tmux inside the distro) and in local Windows tabs (PowerShell, no tmux), File > Open WSL, and tmux keybindings in local panes [#294](https://github.com/jkobierczynski/FeroSSH/pull/294); worktrees there too, with Git for Windows run directly with no shell [#295](https://github.com/jkobierczynski/FeroSSH/pull/295); Show what changed in WSL panes and starting an agent in an existing worktree [#296](https://github.com/jkobierczynski/FeroSSH/pull/296).
 
 ### Scripts (formerly snippets)
 
@@ -330,6 +338,10 @@ A review of the new fleet management features, an outside review of the team lib
 - Security rules another window or PC added are kept when saving [#267](https://github.com/jkobierczynski/FeroSSH/pull/267), rule lines FeroSSH does not understand are kept and flagged instead of dropped [#269](https://github.com/jkobierczynski/FeroSSH/pull/269), rules apply to every connection that reaches the same machine [#270](https://github.com/jkobierczynski/FeroSSH/pull/270), and an encrypted import shows what it changes and keeps tags, folders and host key checks [#271](https://github.com/jkobierczynski/FeroSSH/pull/271). A desktop through Via SSH asks under `ConfirmConnect` before its tunnel opens [#274](https://github.com/jkobierczynski/FeroSSH/pull/274).
 - A team library older than the last one used is refused, for each signing key and at any path, and only key files in the home folder travel [#283](https://github.com/jkobierczynski/FeroSSH/pull/283). Checking and raising a key's date became one step, so two windows cannot race [#287](https://github.com/jkobierczynski/FeroSSH/pull/287).
 
+### Advisories
+
+- `curve25519-dalek` 5.1.0 for RUSTSEC-2026-0620, an AVX-512 scalar multiplication bug, published the day it failed `cargo audit` on every branch [#301](https://github.com/jkobierczynski/FeroSSH/pull/301).
+
 ## What testing on Windows found
 
 CI runs on Windows, but nothing in it clicks through the UI. Trying each build on a real PC found bugs that no test caught, and settled several questions:
@@ -341,7 +353,7 @@ CI runs on Windows, but nothing in it clicks through the UI. Trying each build o
   - The exe "growing to 3.1 MB" was the zip size being compared with the exe size.
 - **Antivirus:** Bitdefender flagged `--check-sandbox` as Gen:Suspicious.Cloud, a reputation verdict for a new file, not a detection of what the code does. The answer was a false-positive report, with no code change. Windows also won't delete the exe while a worker process is still running.
 - **WinRM on Windows Home** needed several setup steps: a login sent out through another machine and back hits Windows' NTLM loopback check, the account needs Execute (Invoke) in `winrm configSDDL`, and "Server execution failed" came from the account itself. Windows' own `winrs` failed the same way, which showed that FeroSSH was not at fault.
-- **Confirmed working on Windows:** the first SSH login, the sandbox self-test, both desktop viewers, FIDO2 with a phone passkey, automatic reconnect, snippets, jump hosts, the native tools pane and key generation.
+- **Confirmed working on Windows:** the first SSH login, the sandbox self-test, both desktop viewers, FIDO2 with a phone passkey, automatic reconnect, snippets, jump hosts, the native tools pane, key generation, and images in the Hermes agent's TUI over SSH.
 
 ## Releases
 
@@ -364,6 +376,7 @@ Each release's notes are in [docs/releases](docs/releases). The pull requests ea
 | [v1.5.0](docs/releases/v1.5.0.md) | 2026-11-19 | [#229](https://github.com/jkobierczynski/FeroSSH/pull/229) to [#245](https://github.com/jkobierczynski/FeroSSH/pull/245) (notes [#245](https://github.com/jkobierczynski/FeroSSH/pull/245)) |
 | [v1.5.1](docs/releases/v1.5.1.md) | 2026-11-20 | [#246](https://github.com/jkobierczynski/FeroSSH/pull/246) to [#251](https://github.com/jkobierczynski/FeroSSH/pull/251) and [#253](https://github.com/jkobierczynski/FeroSSH/pull/253) (notes [#253](https://github.com/jkobierczynski/FeroSSH/pull/253)) |
 | [v1.6.0](docs/releases/v1.6.0.md) | 2026-11-24 | [#252](https://github.com/jkobierczynski/FeroSSH/pull/252) and [#254](https://github.com/jkobierczynski/FeroSSH/pull/254) to [#288](https://github.com/jkobierczynski/FeroSSH/pull/288) and [#289](https://github.com/jkobierczynski/FeroSSH/pull/289) (notes [#289](https://github.com/jkobierczynski/FeroSSH/pull/289)) |
+| [v1.6.1](docs/releases/v1.6.1.md) | 2026-11-29 | [#290](https://github.com/jkobierczynski/FeroSSH/pull/290) to [#301](https://github.com/jkobierczynski/FeroSSH/pull/301) and [#302](https://github.com/jkobierczynski/FeroSSH/pull/302) (notes [#302](https://github.com/jkobierczynski/FeroSSH/pull/302)) |
 
 How a release is made: a pull request bumps the version in `Cargo.toml`, adds `docs/releases/<tag>.md` and updates this file. After it merges, the maintainer tags the merge commit with git. [`release.yml`](.github/workflows/release.yml) then builds and attests the exes, and `scripts/sign-release.ps1 -Tag <tag>` signs and publishes them. See [Checks and releases](README.md#checks-and-releases) in the README.
 
