@@ -46,7 +46,7 @@ use std::fmt;
 use zeroize::Zeroize;
 
 /// Protocol version carried in every frame. Bump on any wire change.
-pub const PROTOCOL_VERSION: u8 = 25;
+pub const PROTOCOL_VERSION: u8 = 26;
 
 /// One SSHFP record (RFC 4255): which key algorithm, which hash, and
 /// the hash of the host key.
@@ -548,11 +548,15 @@ pub enum Message {
     Hello { version: u8 },
     /// Terminal bytes, in either direction.
     Data { channel: ChannelId, bytes: Vec<u8> },
-    /// The UI resized a terminal pane.
+    /// The UI resized a terminal pane. `width` x `height` is its text area
+    /// in pixels (0 when unknown), which the pty passes on so programs can
+    /// size pictures they print; it changes with the font too.
     Resize {
         channel: ChannelId,
         cols: u16,
         rows: u16,
+        width: u16,
+        height: u16,
     },
     /// Either side closes a channel.
     Close { channel: ChannelId },
@@ -1496,10 +1500,14 @@ pub fn encode(msg: &Message, out: &mut Vec<u8>) -> Result<(), Error> {
             channel,
             cols,
             rows,
+            width,
+            height,
         } => {
             w.u32(*channel);
             w.u16(*cols);
             w.u16(*rows);
+            w.u16(*width);
+            w.u16(*height);
         }
         Message::Close { channel }
         | Message::IdentitiesRequest { channel }
@@ -2151,6 +2159,8 @@ fn decode_body(body: &[u8]) -> Result<Message, Error> {
             channel: r.u32()?,
             cols: r.u16()?,
             rows: r.u16()?,
+            width: r.u16()?,
+            height: r.u16()?,
         },
         3 => Message::Close { channel: r.u32()? },
         4 => Message::Connect {
@@ -2831,6 +2841,8 @@ mod tests {
                 channel: 7,
                 cols: 120,
                 rows: 40,
+                width: 1080,
+                height: 720,
             },
             Message::Close { channel: u32::MAX },
             Message::Connect {

@@ -27,11 +27,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_OPACITY_MASK_CONTENT_TEXT_NATURAL,
-    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_OPACITY_MASK_CONTENT_TEXT_NATURAL, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap, ID2D1BitmapRenderTarget,
-    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
@@ -47,7 +48,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM};
-use windows::core::{BOOL, Error, HSTRING, PCWSTR, Result, w};
+use windows::core::{BOOL, Error, HSTRING, Interface, PCWSTR, Result, w};
 use windows_core::{ComObject, OutRef, Ref, implement};
 use windows_numerics::Vector2;
 
@@ -1167,6 +1168,11 @@ fn draw_pictures(
     row: &[Cell],
     (ox, top, cw, ch): (f32, f32, f32, f32),
 ) {
+    if !row.iter().any(|c| c.picture.is_some()) {
+        return;
+    }
+    // Every window render target is a device context since Windows 8.
+    let smooth = rt.cast::<ID2D1DeviceContext>().ok();
     let mut x = 0;
     while x < row.len() {
         let Some(first) = row.get(x).and_then(|c| c.picture) else {
@@ -1187,15 +1193,31 @@ fn draw_pictures(
             let src = rect(l, t, r, b);
             let left = ox + x as f32 * cw;
             let dst = rect(left, top, ox + end as f32 * cw, top + ch);
-            // SAFETY: drawing call inside the caller's BeginDraw.
-            unsafe {
-                rt.DrawBitmap(
-                    bitmap,
-                    Some(&dst),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    Some(&src),
-                );
+            match &smooth {
+                // High-quality cubic: a picture shrunk to its cells stays
+                // sharp and smooth, where linear filtering skips pixels
+                // and shimmers.
+                // SAFETY: drawing call inside the caller's BeginDraw.
+                Some(dc) => unsafe {
+                    dc.DrawBitmap(
+                        bitmap,
+                        Some(&dst),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        Some(&src),
+                        None,
+                    );
+                },
+                // SAFETY: drawing call inside the caller's BeginDraw.
+                None => unsafe {
+                    rt.DrawBitmap(
+                        bitmap,
+                        Some(&dst),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&src),
+                    );
+                },
             }
         }
         x = end;

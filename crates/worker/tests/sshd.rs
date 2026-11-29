@@ -238,6 +238,15 @@ async fn run_ui_with(server: &Server, command: &str, trust: bool, known: Vec<Str
         sshfp: None,
     })
     .await;
+    // As the UI does: the pane's pixel size follows the login at once.
+    send(Message::Resize {
+        channel: 1,
+        cols: 80,
+        rows: 24,
+        width: 720,
+        height: 432,
+    })
+    .await;
     let mut seen = Seen::default();
     let deadline = tokio::time::sleep(Duration::from_secs(30));
     tokio::pin!(deadline);
@@ -349,6 +358,21 @@ async fn logs_in_with_a_key_and_runs_a_shell() {
     );
     assert_eq!(cipher, "chacha20-poly1305@openssh.com");
     assert_eq!(host_key, "ssh-ed25519");
+}
+
+/// The pty carries the pane's size in pixels too, for programs that size
+/// pictures by it (`kitten icat`, `chafa`, `timg`).
+#[tokio::test]
+async fn the_pty_has_the_panes_pixel_size() {
+    if !available() || Command::new("python3").arg("-V").output().is_err() {
+        return;
+    }
+    let server = start("pixels", "");
+    let probe = "python3 -c 'import fcntl,struct,termios;\
+print(\"px\",*struct.unpack(\"4H\",fcntl.ioctl(0,termios.TIOCGWINSZ,bytes(8))))'; exit\n";
+    let seen = run_ui(&server, probe, true).await;
+    let output = String::from_utf8_lossy(&seen.output);
+    assert!(output.contains("px 24 80 720 432"), "{seen:?}");
 }
 
 /// UpdateHostKeys: OpenSSH lists its host keys after the login, and
@@ -1658,6 +1682,8 @@ async fn mosh_session_after_an_ssh_login() {
                                 channel: 1,
                                 cols: 100,
                                 rows: 30,
+                                width: 0,
+                                height: 0,
                             })
                             .await
                             .unwrap();

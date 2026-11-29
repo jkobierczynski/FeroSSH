@@ -985,6 +985,8 @@ struct Ctx {
     shared: SharedRef,
     /// The latest pane size, applied when the pty is requested.
     size: (u16, u16),
+    /// The pane's text area in pixels, 0 x 0 until the UI says.
+    pixels: (u16, u16),
     /// X11 forwarding to ask for with the shell.
     x11: Option<X11Auth>,
     /// What else the shell's channel asks for.
@@ -1048,7 +1050,16 @@ async fn drive<T>(
                             let _ = tx.send(answers);
                         }
                     }
-                    Some(Message::Resize { cols, rows, .. }) => ctx.size = (cols, rows),
+                    Some(Message::Resize {
+                        cols,
+                        rows,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        ctx.size = (cols, rows);
+                        ctx.pixels = (width, height);
+                    }
                     // The server may list its host keys while the shell
                     // is still opening, and the UI answer at once.
                     Some(m @ (Message::HostKeysProve { .. } | Message::Rekey { .. })) => {
@@ -1084,6 +1095,7 @@ pub async fn run(
         out: out.clone(),
         shared: shared.clone(),
         size: (params.cols, params.rows),
+        pixels: (0, 0),
         x11: params.x11.clone(),
         options: params.options.clone(),
         forwards: None,
@@ -1169,6 +1181,7 @@ pub async fn open(
         out: out.clone(),
         shared: Arc::default(),
         size,
+        pixels: (0, 0),
         x11,
         options,
         forwards: None,
@@ -1797,9 +1810,18 @@ async fn pump(
         channel.agent_forward(false).await?;
     }
     let (cols, rows) = ctx.size;
+    let (width, height) = ctx.pixels;
     if ctx.options.pty {
         channel
-            .request_pty(false, TERM, cols.into(), rows.into(), 0, 0, &[])
+            .request_pty(
+                false,
+                TERM,
+                cols.into(),
+                rows.into(),
+                width.into(),
+                height.into(),
+                &[],
+            )
             .await?;
     }
     match &ctx.options.command {
@@ -1816,8 +1838,16 @@ async fn pump(
         while let Some(msg) = input_rx.recv().await {
             let sent = match msg {
                 Message::Data { bytes, .. } => write.data(&bytes[..]).await,
-                Message::Resize { cols, rows, .. } => {
-                    write.window_change(cols.into(), rows.into(), 0, 0).await
+                Message::Resize {
+                    cols,
+                    rows,
+                    width,
+                    height,
+                    ..
+                } => {
+                    write
+                        .window_change(cols.into(), rows.into(), width.into(), height.into())
+                        .await
                 }
                 _ => Ok(()),
             };

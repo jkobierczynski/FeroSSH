@@ -282,3 +282,86 @@ fn kitty_crop_is_per_placement() {
     let (g, _) = grid(&t);
     assert!(g.pictures().is_empty());
 }
+
+/// Kitty's Unicode placeholders, as the Hermes agent's TUI and `kitten
+/// icat --unicode-placeholder` (tmux) send them: a virtual placement
+/// (`U=1`), then U+10EEEE cells whose colour is the image id and whose
+/// combining marks are the row (and column).
+#[test]
+fn kitty_unicode_placeholders() {
+    let mut t = term(20, 6);
+    // 30 x 40 pixels fit 3 x 2 cells of 10 x 20 exactly. Id 0x8001.
+    let data = encode(&png(30, 40, &[255u8; 30 * 40 * 4]));
+    t.feed(format!("ab\x1b_Ga=T,U=1,i=32769,c=3,r=2,f=100,q=2;{data}\x1b\\").as_bytes());
+    let (g, cursor) = grid(&t);
+    // Nothing shown yet, and the cursor did not move.
+    assert!(g.pictures().is_empty());
+    assert_eq!(cursor.map(|c| (c.x, c.y)), Some((2, 0)));
+    // Row 0 with its row mark (U+0305) on the first cell only: the
+    // columns count on by themselves. Row 1 (U+030D) on the next line.
+    let fg = "\x1b[38;2;0;128;1m";
+    let p = '\u{10EEEE}';
+    t.feed(
+        format!(
+            "\r\n {fg}{p}\u{305}{p}{p}\x1b[39mz\r\n {fg}{p}\u{30D}{p}\u{30D}\u{30E}{p}\x1b[39m"
+        )
+        .as_bytes(),
+    );
+    let (g, _) = grid(&t);
+    let at = |x, y| pic(&g, x, y).map(|p| (p.row, p.col, p.rows, p.cols));
+    assert_eq!(at(0, 1), None);
+    assert_eq!(at(1, 1), Some((0, 0, 2, 3)));
+    assert_eq!(at(3, 1), Some((0, 2, 2, 3)));
+    assert_eq!(g.cell(4, 1).unwrap().ch, 'z');
+    assert_eq!(at(1, 2), Some((1, 0, 2, 3)));
+    // An explicit column mark (U+030E is 2) wins; the cell after it goes on.
+    assert_eq!(at(2, 2), Some((1, 2, 2, 3)));
+    assert_eq!(at(3, 2), None, "column 3 is past the picture");
+    assert_eq!(g.cell(1, 1).unwrap().ch, ' ');
+    assert_eq!(g.pictures().len(), 1);
+    // Ctrl+click finds it, at its own size.
+    let picture = t.picture_at(2, 1).unwrap();
+    assert_eq!((picture.width, picture.height), (30, 40));
+    // Another id's placeholders show nothing.
+    t.feed(b"\r\n\x1b[38;2;0;0;9m\xf4\x8e\xbb\xae\x1b[39m");
+    let (g, _) = grid(&t);
+    assert_eq!(pic(&g, 0, 3), None);
+    // Deleting the placement leaves plain placeholders.
+    t.feed(b"\x1b_Ga=d,d=i,i=32769\x1b\\");
+    let (g, _) = grid(&t);
+    assert_eq!(pic(&g, 1, 1), None);
+}
+
+/// A picture whose shape is not its cells' is fitted inside them and
+/// centred, as kitty does, rather than stretched.
+#[test]
+fn kitty_virtual_placement_keeps_the_shape() {
+    let mut t = term(20, 6);
+    // Square, in 3 x 2 cells of 10 x 20 (30 x 40 pixels): padded to
+    // 30 x 40 by clear rows above and below.
+    let data = encode(&[255u8; 30 * 30 * 4]);
+    t.feed(format!("\x1b_Ga=T,U=1,i=5,c=3,r=2,f=32,s=30,v=30,q=2;{data}\x1b\\").as_bytes());
+    t.feed("\x1b[38;5;5m\u{10EEEE}\u{305}\u{10EEEE}\u{10EEEE}".as_bytes());
+    let (g, _) = grid(&t);
+    let p = pic(&g, 0, 0).unwrap();
+    let picture = g.picture(p.key).unwrap();
+    assert_eq!((picture.width, picture.height), (30, 40));
+    assert_eq!(picture.pixels[0], 0, "clear above");
+    assert_eq!(
+        picture.pixels[30 * 5],
+        0xFFFF_FFFF,
+        "the picture from row 5"
+    );
+    // Without an id a virtual placement is refused.
+    t.feed(
+        format!(
+            "\x1b_Ga=T,U=1,I=4,c=3,r=2,f=32,s=1,v=1;{}\x1b\\",
+            encode(&[0; 4])
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        replies(&mut t),
+        vec![b"\x1b_GI=4;EINVAL:malformed picture\x1b\\".to_vec()]
+    );
+}

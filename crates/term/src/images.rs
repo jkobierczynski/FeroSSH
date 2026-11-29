@@ -377,6 +377,18 @@ pub(crate) struct Store {
     /// A kitty transmission whose chunks are still coming: its first
     /// chunk's keys and the payload so far.
     pub chunks: Option<(Vec<u8>, Vec<u8>)>,
+    /// Virtual placements (`U=1`) by kitty image id: the picture shown
+    /// where the host prints Unicode placeholders, and its cells.
+    virtuals: HashMap<u32, Virtual>,
+}
+
+/// A kitty virtual placement: picture `key` over `cols` x `rows` cells of
+/// Unicode placeholders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Virtual {
+    pub key: u32,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 impl Store {
@@ -418,6 +430,29 @@ impl Store {
             keys.retain(|k| *k != key);
         }
         self.derived.retain(|_, keys| !keys.is_empty());
+        self.virtuals.retain(|_, v| v.key != key);
+    }
+
+    /// Makes `v` kitty image `id`'s virtual placement, in place of any
+    /// earlier one.
+    pub fn set_virtual(&mut self, id: u32, v: Virtual) {
+        self.virtuals.insert(id, v);
+    }
+
+    /// Kitty image `id`'s virtual placement, if its picture is kept.
+    pub fn virtual_of(&self, id: u32) -> Option<(Virtual, &Picture)> {
+        let v = *self.virtuals.get(&id)?;
+        Some((v, self.get(v.key)?))
+    }
+
+    /// Takes away kitty image `id`'s virtual placement, or every one.
+    pub fn remove_virtual(&mut self, id: Option<u32>) {
+        match id {
+            Some(id) => {
+                self.virtuals.remove(&id);
+            }
+            None => self.virtuals.clear(),
+        }
     }
 
     /// Notes that `key` is a cropped copy of kitty image `id`.

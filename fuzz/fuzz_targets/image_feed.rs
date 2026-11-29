@@ -1,7 +1,8 @@
 //! Feeds arbitrary host output to a terminal with inline images on, in
 //! arbitrary chunks, with resizes and scrolling in between. It must never
 //! panic, every picture cell must point at a picture the grid has, and
-//! replies must be plain ASCII escape sequences.
+//! replies must be plain ASCII escape sequences. Kitty Unicode
+//! placeholders (U+10EEEE with combining marks) are resolved too.
 
 #![no_main]
 
@@ -45,6 +46,8 @@ fuzz_target!(|data: &[u8]| {
             _ => {}
         }
         let _ = t.draw_into(&mut grid, true);
+        // Ctrl+click anywhere: a kitty Unicode placeholder or a picture.
+        let _ = t.picture_at(i % 23, i % 7);
         for y in 0..grid.rows() {
             for cell in grid.row(y).unwrap_or(&[]) {
                 if let Some(at) = cell.picture {

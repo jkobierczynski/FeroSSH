@@ -177,10 +177,13 @@ impl TelnetSession {
 
     pub fn resize(&self, cols: u16, rows: u16) -> Option<Effect> {
         matches!(self.state, State::Connecting | State::Connected).then(|| {
+            // Telnet's window size (NAWS) has no pixels.
             Effect::Send(Message::Resize {
                 channel: self.channel,
                 cols,
                 rows,
+                width: 0,
+                height: 0,
             })
         })
     }
