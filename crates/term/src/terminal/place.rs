@@ -4,12 +4,13 @@
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell as TermCell, Hyperlink};
+use alacritty_terminal::vte::ansi::Color;
 use alacritty_terminal::vte::ansi::Handler;
-use ferossh_images::kitty::Command;
+use ferossh_images::kitty::{self, Command};
 use ferossh_images::{Error, Limits, iterm};
 
 use super::{MAX_COLS, MAX_ROWS, Terminal, WATCH_BUMP};
-use crate::images::{MARKER_ID, Marker, Piece, Scanner, Sequence, Store};
+use crate::images::{MARKER_ID, Marker, Piece, Scanner, Sequence, Store, Virtual};
 
 /// Replies to kitty graphics commands kept between two `take_actions`.
 const MAX_REPLIES: usize = 64;
@@ -187,6 +188,9 @@ impl Terminal {
         cmd: &Command,
         picture: &ferossh_render::Picture,
     ) -> Result<(), Error> {
+        if cmd.virtual_placement {
+            return self.kitty_virtual(cmd, picture);
+        }
         let after = if cmd.cursor_stays {
             After::Stay
         } else {
@@ -225,6 +229,140 @@ impl Terminal {
         Ok(())
     }
 
+    /// `U=1`: a virtual placement. Nothing is drawn at the cursor; the
+    /// picture shows where the host prints Unicode placeholders with
+    /// this image's id, fitted into `c` x `r` cells with its shape kept,
+    /// centred, as kitty does. Programs that redraw their screens (TUIs,
+    /// tmux) use it, since placeholders are text they can move.
+    fn kitty_virtual(
+        &mut self,
+        cmd: &Command,
+        picture: &ferossh_render::Picture,
+    ) -> Result<(), Error> {
+        if cmd.id == 0 {
+            return Err(Error::Invalid);
+        }
+        let whole = ferossh_images::Picture {
+            width: picture.width,
+            height: picture.height,
+            pixels: picture.pixels.to_vec(),
+        };
+        let cropped = cmd.src_x | cmd.src_y | cmd.src_w | cmd.src_h != 0;
+        let part = if cropped {
+            let w = if cmd.src_w == 0 {
+                whole.width
+            } else {
+                cmd.src_w
+            };
+            let h = if cmd.src_h == 0 {
+                whole.height
+            } else {
+                cmd.src_h
+            };
+            whole
+                .crop(cmd.src_x, cmd.src_y, w, h)
+                .ok_or(Error::Invalid)?
+        } else {
+            whole
+        };
+        let (cols, rows) = self.kitty_cells(cmd, part.width, part.height);
+        let (cols, rows) = (cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS));
+        let (cw, ch) = self.cell_px();
+        let boxed = letterbox(
+            &part,
+            cols as u64 * u64::from(cw),
+            rows as u64 * u64::from(ch),
+        );
+        let key = match boxed {
+            Some(b) => self.add_and_place(b, (cols, rows), None),
+            None if cropped => self.add_and_place(part, (cols, rows), None),
+            // The picture as sent fits the cells: no copy.
+            None => Some(picture.key),
+        };
+        let images = self.images.as_mut().ok_or(Error::Invalid)?;
+        let key = key.ok_or(Error::Invalid)?;
+        if key != picture.key {
+            images.store.derive_kitty(cmd.id, key);
+        }
+        images.store.set_virtual(
+            cmd.id,
+            Virtual {
+                key,
+                cols: cols as u16,
+                rows: rows as u16,
+            },
+        );
+        Ok(())
+    }
+
+    /// The pictures Unicode placeholders in viewport row `line` stand
+    /// for, cell by cell; `None` when there are none.
+    pub(super) fn placeholders(
+        &self,
+        line: Line,
+    ) -> Option<Vec<Option<(ferossh_render::PictureCell, &ferossh_render::Picture)>>> {
+        let images = self.images.as_ref()?;
+        let row = &self.term.grid()[line];
+        let cols = self.term.columns();
+        if !(0..cols).any(|x| row[Column(x)].c == kitty::PLACEHOLDER) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(cols);
+        // The cell before: image id, row and column, for marks left out.
+        let mut prev: Option<(u32, u32, u32)> = None;
+        for x in 0..cols {
+            let cell = &row[Column(x)];
+            if cell.c != kitty::PLACEHOLDER {
+                prev = None;
+                out.push(None);
+                continue;
+            }
+            let low = match cell.fg {
+                Color::Spec(rgb) => {
+                    u32::from(rgb.r) << 16 | u32::from(rgb.g) << 8 | u32::from(rgb.b)
+                }
+                Color::Indexed(i) => u32::from(i),
+                Color::Named(_) => 0,
+            };
+            let mut marks = cell
+                .zerowidth()
+                .into_iter()
+                .flatten()
+                .map(|&c| kitty::diacritic_index(c));
+            let (r, c, top) = (
+                marks.next().flatten(),
+                marks.next().flatten(),
+                marks.next().flatten(),
+            );
+            // A mark left out follows the cell before, as in kitty: the
+            // same row, the next column, the same top byte of the id.
+            let follows = prev
+                .filter(|(pid, prow, _)| pid & 0xFF_FFFF == low && r.is_none_or(|r| r == *prow));
+            let id = match (top, follows) {
+                (Some(t), _) => low | t << 24,
+                (None, Some((pid, ..))) => pid,
+                (None, None) => low,
+            };
+            let row_no = r.or(follows.map(|(_, r, _)| r)).unwrap_or(0);
+            let col_no = c.or(follows.map(|(.., c)| c + 1)).unwrap_or(0);
+            prev = Some((id, row_no, col_no));
+            let found = images.store.virtual_of(id).and_then(|(v, picture)| {
+                (row_no < u32::from(v.rows) && col_no < u32::from(v.cols)).then_some((
+                    ferossh_render::PictureCell {
+                        key: v.key,
+                        row: row_no as u16,
+                        col: col_no as u16,
+                        rows: v.rows,
+                        cols: v.cols,
+                    },
+                    picture,
+                ))
+            });
+            out.push(found);
+        }
+        Some(out)
+    }
+
     /// `a=d`: lower case removes pictures from the screen, upper case
     /// forgets their data too.
     fn kitty_delete(&mut self, cmd: &Command) {
@@ -245,10 +383,10 @@ impl Terminal {
             // FeroSSH keeps apart, so nothing to do.
             _ => return,
         };
+        let id = which.is_some().then_some(cmd.id);
+        images.store.remove_virtual(id);
         if free {
-            images
-                .store
-                .free_kitty(if which.is_some() { Some(cmd.id) } else { None });
+            images.store.free_kitty(id);
         }
         let screen = self.term.screen_lines();
         let cols = self.term.columns();
@@ -456,6 +594,18 @@ impl Terminal {
         Some((at, images.store.get(at.key)?))
     }
 
+    /// The picture under a viewport cell, for opening it full size.
+    pub fn picture_at(&self, col: usize, row: usize) -> Option<ferossh_render::Picture> {
+        let point = self.grid_point(col, row);
+        let cell = &self.term.grid()[point];
+        if let Some((_, picture)) = self.picture_cell(cell, point.column.0) {
+            return Some(picture.clone());
+        }
+        let row = self.placeholders(point.line)?;
+        let (_, picture) = row.into_iter().nth(point.column.0)??;
+        Some(picture.clone())
+    }
+
     /// Turns inline images on or off. Off, the sequences go to the
     /// emulator, which ignores them, and kept pictures are dropped.
     pub fn set_images(&mut self, on: bool) {
@@ -478,4 +628,45 @@ impl Terminal {
             .map(|i| std::mem::take(&mut i.replies))
             .unwrap_or_default()
     }
+}
+
+/// `p` padded with clear pixels to the shape of a `box_w` x `box_h` pixel
+/// box, centred, so drawing it over the box keeps its shape; `None` when
+/// it has that shape already (to a pixel) or the padding would pass the
+/// picture limits.
+fn letterbox(
+    p: &ferossh_images::Picture,
+    box_w: u64,
+    box_h: u64,
+) -> Option<ferossh_images::Picture> {
+    let (w, h) = (u64::from(p.width), u64::from(p.height));
+    if w == 0 || h == 0 || box_w == 0 || box_h == 0 {
+        return None;
+    }
+    // Wider than the box: taller canvas; else a wider one.
+    let (nw, nh) = if w * box_h > h * box_w {
+        (w, (w * box_h).div_ceil(box_w))
+    } else {
+        ((h * box_w).div_ceil(box_h), h)
+    };
+    if nw.abs_diff(w) <= 1 && nh.abs_diff(h) <= 1 {
+        return None;
+    }
+    let (nw, nh) = (u32::try_from(nw).ok()?, u32::try_from(nh).ok()?);
+    if !Limits::DEFAULT.allows(nw, nh) {
+        return None;
+    }
+    let (left, top) = ((nw - p.width) / 2, (nh - p.height) / 2);
+    let mut pixels = vec![0u32; nw as usize * nh as usize];
+    for (y, src) in p.pixels.chunks_exact(p.width as usize).enumerate() {
+        let at = (top as usize + y) * nw as usize + left as usize;
+        if let Some(dst) = pixels.get_mut(at..at + src.len()) {
+            dst.copy_from_slice(src);
+        }
+    }
+    Some(ferossh_images::Picture {
+        width: nw,
+        height: nh,
+        pixels,
+    })
 }

@@ -131,6 +131,8 @@ async fn runs_a_shell_over_telnet() {
         channel: 9,
         cols: 132,
         rows: 43,
+        width: 0,
+        height: 0,
     })
     .await;
     // Give the size a moment to reach the pty before asking.

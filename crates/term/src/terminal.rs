@@ -270,6 +270,8 @@ pub struct Terminal {
     /// Keeps the kitty keyboard mode stacks clear of the depth where
     /// alacritty_terminal 0.26 panics.
     pushes: PushGuard,
+    /// Finds `CSI 16 t`, the cell size query, which the emulator ignores.
+    cell_queries: CellSizeQueries,
     highlighter: Option<Rc<Highlighter>>,
     highlight_cache: RefCell<Option<highlight::Cache>>,
     /// Stop patterns from the settings; with the one typed into the stop
@@ -331,6 +333,7 @@ impl Terminal {
             scrollback: settings.scrollback.min(Settings::MAX_SCROLLBACK),
             keys: settings.keys,
             pushes: PushGuard::default(),
+            cell_queries: CellSizeQueries::default(),
             highlighter: None,
             highlight_cache: RefCell::new(None),
             stop_rules: Vec::new(),
@@ -528,25 +531,36 @@ impl Terminal {
         // Each push onto the kitty keyboard stack is fed on its own once
         // the stacks could be getting deep, see [`PushGuard`]; each OSC 133
         // mark is acted on with the bytes before it on the screen.
-        let mut stops: Vec<(usize, Option<crate::cwd::Mark>)> = self
+        // A cell size query is answered once the bytes up to its end are
+        // on the screen, so its answer keeps its place among the others.
+        let mut stops: Vec<(usize, FeedStop)> = self
             .pushes
             .scan(bytes)
             .into_iter()
-            .map(|at| (at, None))
+            .map(|at| (at, FeedStop::Push))
             .collect();
-        if !marks.is_empty() {
-            stops.extend(marks.into_iter().map(|(at, m)| (at, Some(m))));
+        let queries = self.cell_queries.scan(bytes);
+        if !marks.is_empty() || !queries.is_empty() {
+            stops.extend(marks.into_iter().map(|(at, m)| (at, FeedStop::Mark(m))));
+            stops.extend(queries.into_iter().map(|at| (at, FeedStop::CellSize)));
             stops.sort_by_key(|(at, _)| *at);
         }
         let mut from = 0;
-        for (at, mark) in stops {
+        for (at, stop) in stops {
             if let Some(piece) = bytes.get(from..at) {
                 self.feed_screen(piece);
             }
             from = at;
-            if let Some(mark) = mark {
-                self.command_mark(mark);
-                continue;
+            match stop {
+                FeedStop::Mark(mark) => {
+                    self.command_mark(mark);
+                    continue;
+                }
+                FeedStop::CellSize => {
+                    self.answer_cell_size();
+                    continue;
+                }
+                FeedStop::Push => {}
             }
             if self.pushes.depth >= PushGuard::LIMIT {
                 self.shorten_keyboard_stacks();
@@ -556,6 +570,22 @@ impl Terminal {
         if let Some(rest) = bytes.get(from..) {
             self.feed_screen(rest);
         }
+    }
+
+    /// Answers `CSI 16 t` with the cell size in pixels, `CSI 6 ; height ;
+    /// width t`, as xterm does: with `CSI 14 t` (which the emulator
+    /// answers) it is how programs size the pictures they print.
+    fn answer_cell_size(&mut self) {
+        // Queries held back by a synchronized update answer first, as
+        // they were asked first.
+        if self.sync_deadline().is_some() {
+            self.flush_sync();
+        }
+        let format = |size: WindowSize| format!("\x1b[6;{};{}t", size.cell_height, size.cell_width);
+        self.events
+            .0
+            .borrow_mut()
+            .push(Event::TextAreaSizeRequest(std::sync::Arc::new(format)));
     }
 
     /// Empties both kitty keyboard mode stacks (the main and the
@@ -1739,10 +1769,22 @@ impl Terminal {
             row_cells.clear();
             let line = Line(y as i32 - offset as i32);
             let row = &self.term.grid()[line];
+            let placeholders = self.placeholders(line);
             for x in 0..cols {
                 let cell = &row[Column(x)];
                 let mut out = convert_cell(cell, colors);
-                if let Some(marks) = cell.zerowidth() {
+                let placeholder = placeholders
+                    .as_ref()
+                    .and_then(|p| p.get(x).copied().flatten());
+                if let Some((at, picture)) = placeholder {
+                    // A kitty Unicode placeholder: the picture, not the
+                    // character and its marks.
+                    out.ch = ' ';
+                    out.picture = Some(at);
+                    if !pictures.iter().any(|p| p.key == at.key) {
+                        pictures.push(picture.clone());
+                    }
+                } else if let Some(marks) = cell.zerowidth() {
                     out.cluster = grid.add_cluster(&marks.iter().collect::<String>());
                 }
                 if let Some((at, picture)) = self.picture_cell(cell, x) {
@@ -1916,6 +1958,58 @@ impl PushGuard {
 }
 
 struct PushCount(usize);
+
+/// Where [`Terminal::feed_text`] stops to act.
+#[derive(Debug)]
+enum FeedStop {
+    /// After the final byte's offset: a kitty keyboard push.
+    Push,
+    /// An OSC 133 mark.
+    Mark(crate::cwd::Mark),
+    /// After a `CSI 16 t`.
+    CellSize,
+}
+
+/// Finds `ESC [ 16 t` in the output, across chunks.
+#[derive(Debug, Default)]
+struct CellSizeQueries {
+    /// Bytes of the query matched so far.
+    matched: usize,
+}
+
+impl CellSizeQueries {
+    const QUERY: &[u8] = b"\x1b[16t";
+
+    /// The offsets just past each query that ends in `bytes`.
+    fn scan(&mut self, bytes: &[u8]) -> Vec<usize> {
+        let mut ends = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.matched == 0 {
+                // Fast path to the next ESC.
+                match bytes
+                    .get(i..)
+                    .and_then(|r| r.iter().position(|&c| c == 0x1b))
+                {
+                    Some(at) => i += at,
+                    None => break,
+                }
+            }
+            let b = bytes.get(i).copied().unwrap_or_default();
+            if Self::QUERY.get(self.matched) == Some(&b) {
+                self.matched += 1;
+                if self.matched == Self::QUERY.len() {
+                    self.matched = 0;
+                    ends.push(i + 1);
+                }
+            } else {
+                self.matched = usize::from(b == 0x1b);
+            }
+            i += 1;
+        }
+        ends
+    }
+}
 
 impl alacritty_terminal::vte::Perform for PushCount {
     fn csi_dispatch(

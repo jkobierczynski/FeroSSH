@@ -918,10 +918,19 @@ Programs on the host can print pictures straight into the terminal: plots, thumb
 FeroSSH understands three ways of sending a picture:
 
 - **Sixel** (`img2sixel`, `chafa -f sixel`, `lsix`, gnuplot). With images on, FeroSSH says it has Sixel when a program asks (device attributes), which is how `chafa` and `lsix` find out.
-- **The kitty graphics protocol** (`kitten icat`, `timg -pk`, `chafa -f kitty`): pictures sent in the escape sequence, raw or as PNG, compressed or not, in chunks; shown at once or kept by id and placed later, cropped or scaled to a number of cells, and deleted again. FeroSSH never reads a file on your PC that the host names: transmission by file, temporary file or shared memory is refused, and `kitten icat` then sends the data itself.
+- **The kitty graphics protocol** (`kitten icat`, `timg -pk`, `chafa -f kitty`): pictures sent in the escape sequence, raw or as PNG, compressed or not, in chunks; shown at once or kept by id and placed later, cropped or scaled to a number of cells, and deleted again. FeroSSH never reads a file on your PC that the host names: transmission by file, temporary file or shared memory is refused, and `kitten icat` then sends the data itself. Unicode placeholders work too (`kitten icat --unicode-placeholder`, and what full-screen programs such as the Hermes agent's TUI use): the host sends the picture once as a virtual placement, then prints placeholder characters where it should appear, and FeroSSH draws the picture there, fitted into those cells with its shape kept.
 - **iTerm2 inline images** (`imgcat`, `timg -pi`): PNG only, with the width and height in cells, pixels or percent. A file the host offers for download (`inline=0`) is ignored.
 
-A picture covers the cells under it, from the cursor: it scrolls with the text, goes into the scrollback, and text written over it replaces that part, as in xterm. A new font size keeps a picture on its cells, so it scales with them.
+A picture covers the cells under it, from the cursor: it scrolls with the text, goes into the scrollback, and text written over it replaces that part, as in xterm. A new font size keeps a picture on its cells, so it scales with them. Pictures shrunk or stretched to their cells are smoothed with high-quality filtering. **Ctrl+click** a picture to open it full size in your picture viewer: FeroSSH saves the pixels it decoded as a new PNG in a `FeroSSH-pictures` folder in your temporary folder (removed after a day), so the host's own file never reaches the viewer.
+
+Programs size their pictures by the size of a cell in pixels. FeroSSH tells the server the pane's size in pixels along with its rows and columns (over SSH; Telnet has no way to), and answers the cell size query (`CSI 16 t`) as well as the text area query (`CSI 14 t`).
+
+Some programs pick a protocol only from environment variables that a terminal on the same computer sets, which never reach a server over SSH, and fall back to coloured blocks. Tell them which one to use. For the Hermes agent, put this in `~/.hermes/config.yaml` on the server:
+
+```yaml
+display:
+  inline_images: kitty   # or iterm (classic CLI only)
+```
 
 Inside FeroSSH's tmux integration pictures arrive too, since tmux passes a pane's output on unchanged; programs that wrap them for tmux (`ESC P tmux;`) are unwrapped. Restoring a tmux session later shows only its text.
 

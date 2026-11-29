@@ -365,6 +365,22 @@ fn device_queries_get_fixed_replies() {
     t.set_cell_size(9, 18);
     t.feed(b"\x1b[18t\x1b[14t");
     assert_eq!(replies(&mut t), ["\x1b[8;24;80t", "\x1b[4;432;720t"]);
+    // The cell size (CSI 16 t), in its place among the others, also when
+    // the query is split across reads.
+    t.feed(b"\x1b[14t\x1b[1");
+    t.feed(b"6t\x1b[c\x1b[16t");
+    assert_eq!(
+        replies(&mut t),
+        [
+            "\x1b[4;432;720t",
+            "\x1b[6;18;9t",
+            "\x1b[?6c",
+            "\x1b[6;18;9t"
+        ]
+    );
+    // Near misses are not queries.
+    t.feed(b"\x1b[116t\x1b[16;1t\x1b\x1b[16t");
+    assert_eq!(replies(&mut t), ["\x1b[6;18;9t"]);
 }
 
 #[test]

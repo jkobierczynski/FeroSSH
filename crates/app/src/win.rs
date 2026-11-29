@@ -4380,6 +4380,16 @@ enum Spot {
     Nothing,
 }
 
+/// A pane's text area in pixels, `cols` x `rows` cells of `m`, for the
+/// pty's pixel size: what `kitten icat`, `chafa` and `timg` size pictures
+/// by. Padding is not part of it, as in xterm.
+fn text_pixels(cols: usize, rows: usize, m: CellMetrics) -> (u16, u16) {
+    (
+        clamp16(cols.saturating_mul(m.width as usize)),
+        clamp16(rows.saturating_mul(m.height as usize)),
+    )
+}
+
 fn clamp16(v: usize) -> u16 {
     u16::try_from(v).unwrap_or(u16::MAX)
 }
@@ -9059,6 +9069,8 @@ impl Window {
             return;
         };
         let (cols, rows) = (clamp16(p.term.cols()), clamp16(p.term.rows()));
+        let (width, height) = text_pixels(p.term.cols(), p.term.rows(), p.metrics);
+        session.set_pixels(width, height);
         let effects = match shared {
             Some(connection) => session.start_on(connection, cols, rows),
             None => session.start(cols, rows),
@@ -15713,7 +15725,9 @@ impl Window {
                     shell.resize(cols, rows);
                     None
                 }
-                Host::Ssh(session) => session.resize(clamp16(cols), clamp16(rows)),
+                Host::Ssh(session) => {
+                    session.resize(clamp16(cols), clamp16(rows), text_pixels(cols, rows, m))
+                }
                 Host::Telnet(session) => session.resize(clamp16(cols), clamp16(rows)),
                 _ => None,
             };
@@ -21979,6 +21993,11 @@ impl Window {
         match button {
             MouseButton::Left => {
                 if mods.ctrl
+                    && let Some(picture) = p.term.picture_at(col, row)
+                {
+                    return Some(Command::OpenPicture(picture));
+                }
+                if mods.ctrl
                     && let Some(link) = p
                         .term
                         .link_at(col, row)
@@ -26052,6 +26071,8 @@ enum Command {
     ClipboardWrite(String),
     /// Ctrl+click on an OSC 8 link; the target is unchecked.
     OpenLink(String),
+    /// Ctrl+click on a picture the host printed: open it full size.
+    OpenPicture(ferossh_render::Picture),
     /// A port-forward preview's address, forwarded here: opened in the
     /// browser without asking, as the user just clicked for it.
     OpenPreview(String),
@@ -29562,6 +29583,27 @@ fn run_command(hwnd: HWND, command: Command) {
                     clipboard_preview(&raw, PREVIEW_CHARS)
                 );
                 dialog(hwnd, &text, MB_OK | MB_ICONWARNING);
+            }
+        },
+        Command::OpenPicture(picture) => match crate::picture_file::write(&picture) {
+            // SAFETY: a PNG FeroSSH just wrote, handed to the default
+            // picture viewer.
+            Ok(path) => unsafe {
+                ShellExecuteW(
+                    Some(hwnd),
+                    w!("open"),
+                    &HSTRING::from(path.as_os_str()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                );
+            },
+            Err(e) => {
+                dialog(
+                    hwnd,
+                    &format!("FeroSSH could not save the picture to open it: {e}"),
+                    MB_OK | MB_ICONWARNING,
+                );
             }
         },
         Command::UpdateTitle => {

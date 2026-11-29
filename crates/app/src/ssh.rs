@@ -745,6 +745,8 @@ pub struct SshSession {
     jump: bool,
     /// The pane's size, for a login that starts after its jump hosts'.
     size: Cell<(u16, u16)>,
+    /// The pane's text area in pixels (0 x 0 unknown), for the pty.
+    pixels: Cell<(u16, u16)>,
     /// The end of a login whose stream the jump host before it has not
     /// yet said is gone: held until it says why, so the reason shows
     /// first. The two workers' messages come in any order.
@@ -976,6 +978,7 @@ impl SshSession {
             proxy_typed: false,
             jump: false,
             size: Cell::new((80, 24)),
+            pixels: Cell::new((0, 0)),
             held: None,
             pinned_key: None,
             host_keys: None,
@@ -1326,8 +1329,38 @@ impl SshSession {
             });
             return effects;
         }
-        effects.push(self.connect_message());
+        effects.extend(self.connect_messages());
         effects
+    }
+
+    /// [`Self::connect_message`], then the pane's size in pixels when it
+    /// is known: the worker takes it for the pty it asks for after the
+    /// login, so programs on the host can size pictures.
+    fn connect_messages(&self) -> Vec<Effect> {
+        let mut effects = vec![self.connect_message()];
+        effects.extend(self.pixel_size());
+        effects
+    }
+
+    /// A [`Message::Resize`] with the pane's pixel size, when it is known
+    /// and this login opens a shell.
+    fn pixel_size(&self) -> Option<Effect> {
+        let (cols, rows) = self.size.get();
+        let (width, height) = self.pixels.get();
+        (!self.jump && width > 0 && height > 0).then(|| {
+            Effect::Send(Message::Resize {
+                channel: self.channel,
+                cols,
+                rows,
+                width,
+                height,
+            })
+        })
+    }
+
+    /// Sets the pane's text area in pixels, for the next login.
+    pub fn set_pixels(&self, width: u16, height: u16) {
+        self.pixels.set((width, height));
     }
 
     /// The [`Message::Connect`] that starts this login.
@@ -1627,7 +1660,8 @@ impl SshSession {
     /// channel: no new login.
     pub fn start_on(&mut self, connection: ChannelId, cols: u16, rows: u16) -> Vec<Effect> {
         self.connection = connection;
-        vec![
+        self.size.set((cols, rows));
+        let mut effects = vec![
             Effect::Show(dim(&format!(
                 "Opening a new shell on the connection to {}...",
                 self.target.label()
@@ -1640,7 +1674,9 @@ impl SshSession {
                 x11: self.x11.clone(),
                 options: self.target.shell_options(),
             }),
-        ]
+        ];
+        effects.extend(self.pixel_size());
+        effects
     }
 
     /// Whether this shell was opened on another tab's connection rather
@@ -1703,13 +1739,18 @@ impl SshSession {
             .collect()
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) -> Option<Effect> {
+    /// The pane is now `cols` x `rows`, `width` x `height` pixels of text
+    /// area (0 x 0 when unknown).
+    pub fn resize(&self, cols: u16, rows: u16, (width, height): (u16, u16)) -> Option<Effect> {
         self.size.set((cols, rows));
+        self.pixels.set((width, height));
         matches!(self.state, State::Connecting | State::Connected).then(|| {
             Effect::Send(Message::Resize {
                 channel: self.channel,
                 cols,
                 rows,
+                width,
+                height,
             })
         })
     }
@@ -2988,7 +3029,7 @@ impl SshSession {
             Purpose::ProxyPassword => {
                 self.proxy_password = Some(text);
                 self.proxy_typed = true;
-                vec![self.connect_message()]
+                self.connect_messages()
             }
             Purpose::TrustHostKey { key } => {
                 if text.trim() != "yes" {

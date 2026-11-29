@@ -894,6 +894,8 @@ impl Pane {
                 channel: 1,
                 cols,
                 rows,
+                width: 0,
+                height: 0,
             })
             .await
             .unwrap();
