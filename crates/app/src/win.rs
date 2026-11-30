@@ -1629,6 +1629,14 @@ struct Window {
     toast_queue: VecDeque<PaneId>,
     /// Window > Recent notifications: what asked for attention lately.
     notes: crate::attention::History<PaneId>,
+    /// The Agent dashboard's git branch of each agent pane outside a
+    /// worktree of its own, as last looked up on its server.
+    branches: HashMap<PaneId, BranchLook>,
+    /// The branch look-ups running, by exec channel.
+    branch_reads: HashMap<ChannelId, BranchRead>,
+    /// The web server ports each agent pane printed lately (for the
+    /// Agent dashboard), newest last.
+    pane_ports: HashMap<PaneId, Vec<u16>>,
     /// The panes the last frame drew a ring around because they want the
     /// user: when that changes, everything redraws (the ring sits in
     /// the pane's padding, which only a full frame paints over).
@@ -2039,6 +2047,22 @@ struct SystemRead {
     connection: ChannelId,
     /// The connection's name.
     alias: String,
+    out: Vec<u8>,
+}
+
+/// An agent pane's git branch for the Agent dashboard: when it was last
+/// asked for, and what the server said (`None`: no repository, or no
+/// answer yet).
+struct BranchLook {
+    asked: Instant,
+    name: Option<String>,
+}
+
+/// A branch look-up ([`crate::agents::branch_command`]) running on a
+/// server.
+struct BranchRead {
+    connection: ChannelId,
+    pane: PaneId,
     out: Vec<u8>,
 }
 
@@ -3265,6 +3289,9 @@ fn create_and_run(launch: Launch, theme: Option<String>) -> Result<()> {
                 toast_queue: VecDeque::new(),
                 notes: crate::attention::History::default(),
                 ringed: Vec::new(),
+                branches: HashMap::new(),
+                branch_reads: HashMap::new(),
+                pane_ports: HashMap::new(),
                 wsl_distros: Vec::new(),
                 retries: HashMap::new(),
                 login_alone: HashSet::new(),
@@ -4840,6 +4867,9 @@ impl Window {
                         self.queued.push(command);
                     }
                 }
+                tmux::Action::BranchDir { native, dir } => {
+                    self.read_branch(native, dir.as_bytes());
+                }
                 tmux::Action::DiffDir { native, dir } => {
                     if let Some(command) = self.open_diff(native, dir.into_bytes()) {
                         self.queued.push(command);
@@ -5768,7 +5798,18 @@ impl Window {
                     since: since.map(crate::attention::spoken),
                     waited: asked.map(|_| since.unwrap_or_default()),
                     last: crate::agents::last_line(&p.term.screen_text()),
-                    branch: self.worktree_of(id).map(|w| w.branch.clone()),
+                    branch: self.worktree_of(id).map_or_else(
+                        || self.branches.get(&id).and_then(|b| b.name.clone()),
+                        |w| Some(w.branch.clone()),
+                    ),
+                    ports: self
+                        .pane_ports
+                        .get(&id)
+                        .and_then(|p| crate::agents::ports_text(p)),
+                    note: self
+                        .notes
+                        .latest(id)
+                        .map(|n| format!("{} {}", n.at, n.line)),
                 }
             });
             out.push(LiveSession {
@@ -6092,6 +6133,8 @@ impl Window {
         self.stats
             .retain(|_, f| workers.contains_key(&f.connection));
         self.system_reads
+            .retain(|_, r| workers.contains_key(&r.connection));
+        self.branch_reads
             .retain(|_, r| workers.contains_key(&r.connection));
         self.worktree_jobs
             .retain(|_, j| workers.contains_key(&j.connection));
@@ -6864,6 +6907,109 @@ impl Window {
     }
 
     /// What the inventory's system command printed, or that it ended.
+    /// Looks up the git branch of each agent pane outside a worktree of
+    /// its own, at most every [`crate::agents::BRANCH_EVERY`], while the
+    /// Agent dashboard shows (from the once-a-second tick). Only on SSH
+    /// connections: a read-only command on an exec channel of their own,
+    /// the folder on its standard input.
+    fn look_up_branches(&mut self) {
+        let now = Instant::now();
+        let panes = &self.panes;
+        self.branches.retain(|id, _| panes.contains_key(id));
+        self.pane_ports.retain(|id, _| panes.contains_key(id));
+        let due: Vec<PaneId> = self
+            .panes
+            .keys()
+            .copied()
+            .filter(|&id| self.agent_of(id).is_some() && self.worktree_of(id).is_none())
+            .filter(|&id| self.pane_connection(id).is_some())
+            .filter(|id| {
+                self.branches.get(id).is_none_or(|b| {
+                    now.saturating_duration_since(b.asked) >= crate::agents::BRANCH_EVERY
+                })
+            })
+            .filter(|id| !self.branch_reads.values().any(|r| r.pane == *id))
+            .collect();
+        for id in due {
+            let name = self.branches.remove(&id).and_then(|b| b.name);
+            self.branches.insert(id, BranchLook { asked: now, name });
+            if let Some(g) = self.panes.get(&id).and_then(Pane::gateway) {
+                let actions = self
+                    .tmux
+                    .get_mut(&g)
+                    .filter(|t| t.active())
+                    .map(|t| t.ask_branch_dir(id))
+                    .unwrap_or_default();
+                if !actions.is_empty() {
+                    self.run_tmux(g, actions);
+                    continue;
+                }
+            }
+            if let Some(dir) = self.panes.get(&id).and_then(|p| p.cwd.clone()) {
+                self.read_branch(id, &dir);
+            }
+        }
+    }
+
+    /// Starts the branch look-up of agent pane `id`, in folder `dir`.
+    fn read_branch(&mut self, id: PaneId, dir: &[u8]) {
+        let Some(input) = crate::diff::input(dir) else {
+            return;
+        };
+        let Some(connection) = self.pane_connection(id) else {
+            return;
+        };
+        let channel = self.new_channel();
+        let Some(w) = self.workers.get(&connection) else {
+            return;
+        };
+        w.link.send(Message::Exec {
+            channel,
+            connection,
+            command: crate::agents::branch_command(),
+            split_stderr: true,
+        });
+        w.link.send(Message::Data {
+            channel,
+            bytes: input,
+        });
+        w.link.send(Message::Eof { channel });
+        self.branch_reads.insert(
+            channel,
+            BranchRead {
+                connection,
+                pane: id,
+                out: Vec::new(),
+            },
+        );
+    }
+
+    /// What a branch look-up said, or that it ended.
+    fn on_branch_read(&mut self, channel: ChannelId, msg: Message) {
+        let Some(r) = self.branch_reads.get_mut(&channel) else {
+            return;
+        };
+        match msg {
+            Message::Data { bytes, .. } => {
+                let room = crate::agents::MAX_BRANCH_OUTPUT.saturating_sub(r.out.len());
+                r.out.extend_from_slice(bytes.get(..room).unwrap_or(&bytes));
+            }
+            Message::Disconnected { .. } => {
+                let Some(r) = self.branch_reads.remove(&channel) else {
+                    return;
+                };
+                let name = crate::agents::parse_branch(&r.out);
+                if let Some(b) = self.branches.get_mut(&r.pane)
+                    && b.name != name
+                {
+                    b.name = name;
+                    self.refresh_chrome();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn on_system_read(&mut self, channel: ChannelId, msg: Message) {
         use ferossh_config::inventory::{MAX_SYSTEM_OUTPUT, parse_system};
         let Some(r) = self.system_reads.get_mut(&channel) else {
@@ -12421,6 +12567,14 @@ impl Window {
                     self.on_system_read(c, msg);
                     return false;
                 }
+                if self
+                    .branch_reads
+                    .get(&c)
+                    .is_some_and(|r| r.connection == connection)
+                {
+                    self.on_branch_read(c, msg);
+                    return false;
+                }
                 if self.diff_on(c) == Some(connection) {
                     self.on_diff(c, msg);
                     return false;
@@ -12499,6 +12653,7 @@ impl Window {
                 self.vdesks.retain(|_, v| v.connection != connection);
                 self.stats.retain(|_, f| f.connection != connection);
                 self.system_reads.retain(|_, r| r.connection != connection);
+                self.branch_reads.retain(|_, r| r.connection != connection);
                 let lost: Vec<ChannelId> = self
                     .key_copies
                     .iter()
@@ -14744,6 +14899,9 @@ impl Window {
         }
         // The Session manager shows each agent's state: keep it current.
         let mut chrome = false;
+        if self.side.visible && self.side.view == SideView::Live && self.live_view.dashboard() {
+            self.look_up_branches();
+        }
         if self.side.visible && self.side.view == SideView::Live {
             // As the rows say it: the state and how long, so "quiet 5 s"
             // does not stay while it is a minute.
@@ -17880,7 +18038,10 @@ impl Window {
     /// forward; a port forwarded or turned down is not offered again on
     /// that connection.
     fn scan_preview(&mut self, id: PaneId, bytes: &[u8]) {
-        if !self.settings.port_previews {
+        // An agent pane's are watched anyway, for the ports the Agent
+        // dashboard tells.
+        let agent = self.agent_of(id).is_some();
+        if !self.settings.port_previews && !agent {
             return;
         }
         let Some(connection) = self.pane_connection(id) else {
@@ -17896,6 +18057,19 @@ impl Window {
         }
         let found = scan.1.feed(bytes);
         if found.is_empty() {
+            return;
+        }
+        if agent {
+            let ports = self.pane_ports.entry(id).or_default();
+            let mut changed = false;
+            for u in &found {
+                changed |= crate::agents::note_port(ports, u.port);
+            }
+            if changed && self.side.visible && self.side.view == SideView::Live {
+                self.refresh_chrome();
+            }
+        }
+        if !self.settings.port_previews {
             return;
         }
         let host_id = self.host_pane(id);

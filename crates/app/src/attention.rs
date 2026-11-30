@@ -163,6 +163,9 @@ pub struct Note<K> {
     pub at: String,
     /// Its heading and the first line of its text.
     pub text: String,
+    /// The first line of its text alone (the heading names the pane),
+    /// or the heading when it had none.
+    pub line: String,
     /// How many times in a row it came (a bell that keeps ringing).
     pub count: u32,
 }
@@ -191,6 +194,7 @@ impl<K: Copy + Eq> History<K> {
             None => heading.to_owned(),
         };
         let text = crate::tabstrip::fit(&text, MAX_NOTE);
+        let line = crate::tabstrip::fit(first.unwrap_or(heading), MAX_NOTE);
         if let Some(last) = self.notes.back_mut()
             && last.pane == pane
             && last.text == text
@@ -206,6 +210,7 @@ impl<K: Copy + Eq> History<K> {
             pane,
             at,
             text,
+            line,
             count: 1,
         });
     }
@@ -221,6 +226,11 @@ impl<K: Copy + Eq> History<K> {
             .len()
             .checked_sub(i + 1)
             .and_then(|j| self.notes.get(j))
+    }
+
+    /// Pane `pane`'s latest notification.
+    pub fn latest(&self, pane: K) -> Option<&Note<K>> {
+        self.notes.iter().rev().find(|n| n.pane == pane)
     }
 
     pub fn clear(&mut self) {
@@ -378,6 +388,12 @@ mod tests {
         );
         assert_eq!(h.get(1).map(|n| n.pane), Some(1));
         assert_eq!(h.get(2), None);
+        assert_eq!(
+            h.latest(2).map(|n| n.line.as_str()),
+            Some("Needs your input")
+        );
+        assert_eq!(h.latest(1).map(|n| n.line.as_str()), Some("The bell rang."));
+        assert_eq!(h.latest(7), None);
         for i in 0..MAX_HISTORY + 5 {
             h.push(3, "11:00".into(), &format!("n{i}"), "");
         }
