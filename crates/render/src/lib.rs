@@ -25,7 +25,7 @@ pub use atlas::{AtlasPacker, Slot};
 pub use cell::{Cell, Color, Flags, Rgb};
 pub use cursor::{Cursor, CursorShape};
 #[cfg(windows)]
-pub use d2d::{Frame, Overlay, PaneView, PixelRect, Renderer};
+pub use d2d::{Frame, Overlay, PaneView, PixelRect, PlacedPicture, Renderer};
 pub use font::{CellMetrics, DesignMetrics, FontSpec};
 pub use grid::Grid;
 pub use image::{Image, fit};

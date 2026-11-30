@@ -116,6 +116,24 @@ pub struct PaneView<'a> {
     /// from a clean background: so a shape never darkens by being drawn
     /// twice. Whoever moves one repaints the rows it left and enters.
     pub overlays: &'a [Overlay],
+    /// Pictures the host printed that are drawn apart from their cells:
+    /// zoomed (Ctrl+wheel) or selected. Their cells are left blank and
+    /// each is drawn whole over the rows this frame repaints, as the
+    /// overlays are; whoever moves one repaints the rows it left and
+    /// enters.
+    pub placed: &'a [PlacedPicture],
+}
+
+/// A picture drawn at a place of its own instead of over its cells.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedPicture {
+    pub key: u32,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    /// The selection outline's colour, when the picture is selected.
+    pub outline: Option<Rgb>,
 }
 
 /// A see-through rectangle over a pane's rows.
@@ -1181,6 +1199,7 @@ fn draw_pictures(
     grid: &Grid,
     row: &[Cell],
     (ox, top, cw, ch): (f32, f32, f32, f32),
+    placed: &[PlacedPicture],
 ) {
     if !row.iter().any(|c| c.picture.is_some()) {
         return;
@@ -1200,6 +1219,11 @@ fn draw_pictures(
         {
             last = next;
             end += 1;
+        }
+        // A picture placed apart is drawn whole after the rows.
+        if placed.iter().any(|p| p.key == first.key) {
+            x = end;
+            continue;
         }
         if let (Some(bitmap), Some(picture)) = (bitmaps.get(&first.key), grid.picture(first.key)) {
             let (l, t, _, _) = first.source(picture.width, picture.height);
@@ -1235,6 +1259,65 @@ fn draw_pictures(
             }
         }
         x = end;
+    }
+}
+
+/// Draws the pictures placed apart from their cells (zoomed or selected)
+/// over the repainted `rows`, each row band clipped on its own: a row not
+/// repainted keeps what it shows, so nothing is drawn twice.
+fn draw_placed(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    bitmaps: &HashMap<u32, ID2D1Bitmap>,
+    pane: &PaneView<'_>,
+    rows: impl Iterator<Item = usize>,
+    (oy, ch): (f32, f32),
+) {
+    if pane.placed.is_empty() {
+        return;
+    }
+    let smooth = rt.cast::<ID2D1DeviceContext>().ok();
+    let (left, right) = (pane.rect.left as f32, pane.rect.right as f32);
+    for y in rows {
+        let top = oy + y as f32 * ch;
+        for p in pane.placed {
+            if p.bottom <= top || p.top >= top + ch {
+                continue;
+            }
+            let band = rect(left, top, right, top + ch);
+            let dst = rect(p.left, p.top, p.right, p.bottom);
+            // SAFETY: drawing calls inside the caller's BeginDraw; the
+            // clip is popped below.
+            unsafe {
+                rt.PushAxisAlignedClip(&band, D2D1_ANTIALIAS_MODE_ALIASED);
+                if let Some(bitmap) = bitmaps.get(&p.key) {
+                    match &smooth {
+                        Some(dc) => dc.DrawBitmap(
+                            bitmap,
+                            Some(&dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        ),
+                        None => rt.DrawBitmap(
+                            bitmap,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        ),
+                    }
+                }
+                if let Some(c) = p.outline {
+                    // Two pixels wide, just outside the picture.
+                    let ring = rect(p.left - 1.0, p.top - 1.0, p.right + 1.0, p.bottom + 1.0);
+                    brush.SetColor(&color(c));
+                    rt.DrawRectangle(&ring, brush, 2.0, None::<&ID2D1StrokeStyle>);
+                }
+                rt.PopAxisAlignedClip();
+            }
+        }
     }
 }
 
@@ -1291,7 +1374,7 @@ fn draw_pane(
                 fill(&rect(left, top, left + cw, top + ch), bg);
             }
         }
-        draw_pictures(rt, pictures, pane.grid, row, (ox, top, cw, ch));
+        draw_pictures(rt, pictures, pane.grid, row, (ox, top, cw, ch), pane.placed);
         // A picture covers its cells' backgrounds: a selection over it
         // shows as a tint, and a block cursor on it is drawn again.
         for (x, cell) in row.iter().enumerate() {
@@ -1375,6 +1458,14 @@ fn draw_pane(
             }
         }
     }
+    draw_placed(
+        rt,
+        brush,
+        pictures,
+        pane,
+        rows.iter().map(|(y, _)| *y),
+        (oy, ch),
+    );
     // See-through shapes, only over the rows just repainted.
     for o in pane.overlays {
         for (y, _) in rows {

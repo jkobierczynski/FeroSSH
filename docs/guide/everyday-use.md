@@ -927,6 +927,15 @@ FeroSSH understands three ways of sending a picture:
 
 A picture covers the cells under it, from the cursor: it scrolls with the text, goes into the scrollback, and text written over it replaces that part, as in xterm. A new font size keeps a picture on its cells, so it scales with them. Pictures shrunk or stretched to their cells are smoothed with high-quality filtering. **Ctrl+click** a picture to open it full size in your picture viewer: FeroSSH saves the pixels it decoded as a new PNG in a `FeroSSH-pictures` folder in your temporary folder (removed after a day), so the host's own file never reaches the viewer.
 
+To look at a picture more closely:
+
+- **Click** a picture to select it; an outline in the cursor colour shows which one. Then **Ctrl+wheel** zooms that picture in and out about the mouse pointer (from a quarter to eight times its size), and Ctrl+= and Ctrl+- zoom it about its middle. The text around it stays as it is: a larger picture is drawn over the lines below and beside it, a smaller one leaves blank cells. Only the drawing changes; the host, copied text and the scrollback never see a zoom. **Ctrl+0** puts the selected picture back on its cells. **Esc** or a click anywhere else ends the selection, and the picture keeps its zoom; with no picture selected, Ctrl+wheel and Ctrl+= change the text size as usual.
+- **Double-click** a picture to show it enlarged in a window of its own, as large as fits on the screen (small pictures are enlarged by whole times, so pixel art stays crisp). Any left click, Esc or switching to another program closes it.
+- **Right-click** a picture, in the pane or in the enlarged window, for a menu: Show enlarged, **Save image as...** (a file dialog; the picture is saved as a PNG FeroSSH writes from the pixels it decoded) and Open in the picture viewer. On a picture the right button brings up this menu even when Edit > Right-click pastes is on.
+- **Ctrl+click** opens it in your picture viewer, as above.
+
+In programs that use the mouse themselves (vim with `mouse=a`, htop, tmux with `mouse on`), hold Shift for these clicks, as for selecting text.
+
 Programs size their pictures by the size of a cell in pixels. FeroSSH tells the server the pane's size in pixels along with its rows and columns (over SSH; Telnet has no way to), and answers the cell size query (`CSI 16 t`) as well as the text area query (`CSI 14 t`).
 
 Some programs pick a protocol only from environment variables that a terminal on the same computer sets, which never reach a server over SSH, and fall back to coloured blocks. Tell them which one to use. For the Hermes agent, put this in `~/.hermes/config.yaml` on the server:
