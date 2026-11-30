@@ -106,9 +106,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_COMMAND, WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_EXITMENULOOP, WM_GETDPISCALEDSIZE, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_STARTCOMPOSITION,
     WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSDEADCHAR, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE,
+    WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DeleteMenu, InsertMenuW, MENU_ITEM_FLAGS, ShowWindowAsync, WM_INITMENU, WM_INITMENUPOPUP,
@@ -205,6 +206,11 @@ const MARK_MIN_DIP: i32 = 12;
 const BAR_WIDTH_DIP: i32 = 8;
 const BAR_INSET_DIP: i32 = 2;
 const BAR_ZONE_DIP: i32 = 12;
+/// How long the view takes to glide to where a scroll bar's track is held.
+const GLIDE_TIME: Duration = Duration::from_secs(2);
+/// Steps the glide along, about 60 times a second.
+const TIMER_GLIDE: usize = 21;
+const GLIDE_TICK_MS: u32 = 16;
 /// `WM_MOUSELEAVE` (the windows crate keeps it with the controls).
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Space around the tab strip's and side pane's text, in DIPs.
@@ -781,6 +787,9 @@ mod cmd {
     pub const BROADCAST_SKIP: u32 = 732;
     pub const CLOSE_TAB: u32 = 733;
     pub const RENAME: u32 = 734;
+    /// Window > Word wrap: the focused pane's long lines wrap (a check
+    /// mark, on by default) or stay one row to scroll across.
+    pub const WORD_WRAP: u32 = 735;
     /// Window > Standby window: the status line, on/off, pick by pressing.
     pub const STANDBY_STATUS: u32 = 740;
     pub const STANDBY_TOGGLE: u32 = 741;
@@ -924,6 +933,18 @@ enum Host {
 enum Via {
     Ssh(ChannelId),
     Wsl(String),
+}
+
+/// Whether Window > Word wrap can be turned off in pane `p`: not where
+/// ConPTY mirrors its own screen (local shells), which expects the rows
+/// as wide as the pane, nor where no terminal shows.
+fn word_wrap_applies(p: &Pane) -> bool {
+    let terminal = !matches!(
+        p.host,
+        Host::Local { .. } | Host::Desktop { .. } | Host::Diff(_)
+    ) && p.desktop.is_none();
+    // Turning it back on always works.
+    terminal || !p.term.wraps()
 }
 
 /// What `wsl.exe` running a diff script gave: standard output, standard
@@ -1286,10 +1307,87 @@ impl Pane {
         Some((Rect::new(x, oy, w, len), Rect::new(x, oy + offset, w, size)))
     }
 
-    /// Whether a client point is near enough the right edge to bring up
-    /// the scroll bar.
-    fn in_bar_zone(&self, x: i32, y: i32, dpi: u32) -> bool {
-        self.rect.contains(x, y) && x >= self.rect.right() - scale(BAR_ZONE_DIP, dpi)
+    /// The hover scroll bar across the bottom row, while wrapping is off
+    /// and a line in view reaches past the right edge (or the view is
+    /// scrolled across): its track under the columns, and the thumb in
+    /// it. It stops short of the right edge's bar.
+    fn across_bar(&self, dpi: u32) -> Option<(Rect, Rect)> {
+        if self.desktop.as_ref().is_some_and(|d| d.running()) {
+            return None;
+        }
+        let (room, pos) = self.bar_range(BarAxis::Across);
+        let (ox, _) = self.origin(dpi);
+        let cols = self.term.cols();
+        let len = (cols as i32 * self.metrics.width as i32)
+            .min(self.rect.right() - scale(BAR_ZONE_DIP, dpi) - ox);
+        let (offset, size) =
+            scrollmark::bar(len, cols, room, room - pos, scale(MARK_MIN_DIP, dpi))?;
+        let bottom = self.rows_bottom(dpi);
+        let w = scale(BAR_WIDTH_DIP, dpi).max(4);
+        let y = bottom - scale(BAR_INSET_DIP, dpi).max(1) - w;
+        Some((Rect::new(ox, y, len, w), Rect::new(ox + offset, y, size, w)))
+    }
+
+    /// Where the rows end: the bar across sits in the last one.
+    fn rows_bottom(&self, dpi: u32) -> i32 {
+        let (_, oy) = self.origin(dpi);
+        let rows = self.grid.rows() as i32;
+        (oy + rows * self.metrics.height as i32).min(self.rect.bottom())
+    }
+
+    /// The bar along `axis`: its track and thumb.
+    fn bar(&self, axis: BarAxis, dpi: u32) -> Option<(Rect, Rect)> {
+        match axis {
+            BarAxis::Down => self.scroll_bar(dpi),
+            BarAxis::Across => self.across_bar(dpi),
+        }
+    }
+
+    /// How far the view can move along `axis`, and where it is from the
+    /// start (the oldest line at the top; the left edge).
+    fn bar_range(&self, axis: BarAxis) -> (usize, usize) {
+        match axis {
+            BarAxis::Down => {
+                let history = self.term.history_len();
+                (history, history - self.term.display_offset().min(history))
+            }
+            BarAxis::Across => {
+                let room = self.term.line_width() - self.term.cols();
+                (room, self.term.hscroll().min(room))
+            }
+        }
+    }
+
+    /// Moves the view along `axis` to `pos` from the start (see
+    /// [`Self::bar_range`]). True when it moved.
+    fn set_bar_pos(&mut self, axis: BarAxis, pos: usize) -> bool {
+        let (room, now) = self.bar_range(axis);
+        let pos = pos.min(room);
+        if pos == now {
+            return false;
+        }
+        match axis {
+            BarAxis::Down => {
+                let delta = now as i64 - pos as i64;
+                self.term
+                    .scroll_lines(delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+            }
+            BarAxis::Across => self.term.set_hscroll(pos),
+        }
+        true
+    }
+
+    /// Whether a client point is near enough the right edge (or, for the
+    /// bar across, the bottom edge) to bring up that scroll bar. The
+    /// corner belongs to the right edge's.
+    fn in_bar_zone(&self, axis: BarAxis, x: i32, y: i32, dpi: u32) -> bool {
+        let zone = scale(BAR_ZONE_DIP, dpi);
+        let right = x >= self.rect.right() - zone;
+        self.rect.contains(x, y)
+            && match axis {
+                BarAxis::Down => right,
+                BarAxis::Across => !right && y >= self.rows_bottom(dpi) - zone,
+            }
     }
 
     /// The marks beside the commands that failed (OSC 133 exit code
@@ -1425,11 +1523,13 @@ struct Mouse {
     last_click: Option<(Instant, (usize, usize), u8)>,
     /// Wheel movement not yet worth a line.
     wheel_rest: i32,
+    /// Sideways wheel movement not yet worth a column.
+    hwheel_rest: i32,
     /// The last point seen in the client, for the mouse cursor shape.
     at: (i32, i32),
-    /// The pane whose scroll bar the mouse brought up, and whether it is
-    /// over the thumb.
-    bar: Option<(PaneId, bool)>,
+    /// The pane whose scroll bar the mouse brought up, which one, and
+    /// whether the mouse is over its thumb.
+    bar: Option<(PaneId, BarAxis, bool)>,
 }
 
 /// What a mouse drag moves.
@@ -1457,8 +1557,55 @@ enum Drag {
         start: (i32, i32),
         active: bool,
     },
-    /// A scroll bar's thumb in pane `id`, held `grab` pixels below its top.
-    Scroll { id: PaneId, grab: i32 },
+    /// A scroll bar's thumb in pane `id`, held `grab` pixels from its
+    /// start (top, or left edge for the bar across).
+    Scroll {
+        id: PaneId,
+        axis: BarAxis,
+        grab: i32,
+    },
+    /// A scroll bar's track held down off the thumb: the view glides
+    /// there ([`Glide`]) while the button stays down.
+    Glide { id: PaneId, axis: BarAxis },
+}
+
+/// Which of a pane's hover scroll bars: down its right edge through the
+/// history, or across its bottom while long lines do not wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarAxis {
+    Down,
+    Across,
+}
+
+/// The view gliding to where a scroll bar's track was pressed: from
+/// `from` to `to` (positions as [`Pane::bar_range`] counts them) along an
+/// ease-in-out curve over [`GLIDE_TIME`].
+struct Glide {
+    id: PaneId,
+    axis: BarAxis,
+    from: f64,
+    to: f64,
+    start: Instant,
+}
+
+impl Glide {
+    /// Where the view should be at `now`, and whether it got there.
+    fn at(&self, now: Instant) -> (usize, bool) {
+        let t = now.saturating_duration_since(self.start).as_secs_f64() / GLIDE_TIME.as_secs_f64();
+        let pos = self.from + (self.to - self.from) * ease_in_out(t);
+        (pos.round().max(0.0) as usize, t >= 1.0)
+    }
+}
+
+/// An S curve (cubic ease-in-out) from 0 at `t` 0 to 1 at `t` 1: slow to
+/// start, fastest halfway, slow to stop.
+fn ease_in_out(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
 }
 
 /// What the side pane shows.
@@ -1578,6 +1725,8 @@ struct Window {
     focus_trail: layout::FocusTrail,
     mouse: Mouse,
     drag: Option<Drag>,
+    /// The view gliding to where a scroll bar's track is held.
+    glide: Option<Glide>,
     /// The last left click on a tab: when, and which, for double-clicks.
     tab_click: Option<(Instant, usize)>,
     /// What the side pane showed before a rename opened the session
@@ -3286,6 +3435,7 @@ fn create_and_run(launch: Launch, theme: Option<String>) -> Result<()> {
                 focus_trail: layout::FocusTrail::default(),
                 mouse: Mouse::default(),
                 drag: None,
+                glide: None,
                 tab_click: None,
                 rename_return: None,
                 keymap: Keymap::new(KEY_DEFAULTS, &settings.key_bindings),
@@ -4098,6 +4248,7 @@ fn build_menu() -> Result<HMENU> {
             "&Hide pane (keeps running)\tCtrl+Shift+H",
         )?;
         item(window, cmd::SHOW_HIDDEN, "Show last h&idden pane")?;
+        item(window, cmd::WORD_WRAP, "&Word wrap in this pane")?;
         item(
             window,
             cmd::JOIN_TAB,
@@ -11538,8 +11689,10 @@ impl Window {
             self.diff_key(id, &bytes);
             return;
         }
-        if p.term.display_offset() != 0 || p.term.stopped() {
+        if p.term.display_offset() != 0 || p.term.stopped() || p.term.hscroll() != 0 {
             p.term.scroll_to_bottom();
+            // Word wrap off and scrolled across: back to the cursor.
+            p.term.reveal_cursor();
             self.refresh(id);
         }
         // A login script's secret prompt takes the typing; other typing
@@ -21803,7 +21956,7 @@ impl Window {
                 } => IDC_SIZENS,
                 Drag::Pane { active: true, .. } | Drag::Tab { out: true, .. } => IDC_SIZEALL,
                 Drag::Pane { .. } => IDC_IBEAM,
-                Drag::Tab { .. } | Drag::Scroll { .. } => IDC_ARROW,
+                Drag::Tab { .. } | Drag::Scroll { .. } | Drag::Glide { .. } => IDC_ARROW,
             };
         }
         match self.spot(x, y) {
@@ -21811,7 +21964,7 @@ impl Window {
             Spot::Divider(d) if d.axis == Axis::Row => IDC_SIZEWE,
             Spot::Divider(_) => IDC_SIZENS,
             Spot::Pane(id) if self.preview_hit(id, x, y).is_some() => IDC_HAND,
-            Spot::Pane(id) if self.on_bar(id, x, y) => IDC_ARROW,
+            Spot::Pane(id) if self.on_bar(id, x, y).is_some() => IDC_ARROW,
             Spot::Pane(_) => IDC_IBEAM,
             _ => IDC_ARROW,
         }
@@ -22058,7 +22211,10 @@ impl Window {
 
     /// Finishes a drag.
     fn end_drag(&mut self, drag: Drag, (x, y): (i32, i32)) -> Option<Command> {
-        if let Drag::Scroll { id, .. } = drag {
+        if let Drag::Glide { .. } = drag {
+            self.end_glide();
+        }
+        if let Drag::Scroll { id, .. } | Drag::Glide { id, .. } = drag {
             // Back to the hover look, or gone if the mouse left the edge.
             self.hover_bar(x, y);
             self.refresh(id);
@@ -22127,17 +22283,19 @@ impl Window {
     }
 
     /// The hover scroll bar's shapes for pane `id` as they should look now:
-    /// none unless the mouse brought it up or drags its thumb.
+    /// none unless the mouse brought one up, drags its thumb or holds its
+    /// track.
     fn bar_overlays(&self, id: PaneId) -> Vec<Overlay> {
-        let (hot, held) = match (&self.drag, self.mouse.bar) {
-            (Some(Drag::Scroll { id: d, .. }), _) if *d == id => (true, true),
-            (_, Some((b, thumb))) if b == id => (thumb, false),
+        let (axis, hot, held) = match (&self.drag, self.mouse.bar) {
+            (Some(Drag::Scroll { id: d, axis, .. }), _) if *d == id => (*axis, true, true),
+            (Some(Drag::Glide { id: d, axis }), _) if *d == id => (*axis, false, false),
+            (_, Some((b, axis, thumb))) if b == id => (axis, thumb, false),
             _ => return Vec::new(),
         };
         let Some(p) = self.panes.get(&id) else {
             return Vec::new();
         };
-        let Some((track, thumb)) = p.scroll_bar(self.dpi) else {
+        let Some((track, thumb)) = p.bar(axis, self.dpi) else {
             return Vec::new();
         };
         let ink = p.theme.foreground;
@@ -22160,27 +22318,30 @@ impl Window {
         ]
     }
 
-    /// Whether client (x, y) is on pane `id`'s scroll bar (shown or not).
-    fn on_bar(&self, id: PaneId, x: i32, y: i32) -> bool {
-        self.panes.get(&id).is_some_and(|p| {
-            p.in_bar_zone(x, y, self.dpi)
-                && p.scroll_bar(self.dpi)
-                    .is_some_and(|(t, _)| y >= t.y && y < t.bottom())
-        })
+    /// Which of pane `id`'s scroll bars client (x, y) is on (shown or
+    /// not), and whether it is on that bar's thumb.
+    fn on_bar(&self, id: PaneId, x: i32, y: i32) -> Option<(BarAxis, bool)> {
+        let p = self.panes.get(&id)?;
+        [BarAxis::Down, BarAxis::Across]
+            .into_iter()
+            .find_map(|axis| {
+                if !p.in_bar_zone(axis, x, y, self.dpi) {
+                    return None;
+                }
+                let (track, thumb) = p.bar(axis, self.dpi)?;
+                let along = |r: Rect| match axis {
+                    BarAxis::Down => y >= r.y && y < r.bottom(),
+                    BarAxis::Across => x >= r.x && x < r.right(),
+                };
+                along(track).then(|| (axis, along(thumb)))
+            })
     }
 
-    /// Brings up, updates or hides the scroll bar for the mouse at client
+    /// Brings up, updates or hides a scroll bar for the mouse at client
     /// (x, y) with no button held. True when the mouse is on a bar.
     fn hover_bar(&mut self, x: i32, y: i32) -> bool {
         let now = match self.spot(x, y) {
-            Spot::Pane(id) if self.on_bar(id, x, y) => {
-                let thumb = self
-                    .panes
-                    .get(&id)
-                    .and_then(|p| p.scroll_bar(self.dpi))
-                    .is_some_and(|(_, t)| y >= t.y && y < t.bottom());
-                Some((id, thumb))
-            }
+            Spot::Pane(id) => self.on_bar(id, x, y).map(|(axis, thumb)| (id, axis, thumb)),
             _ => None,
         };
         if now != self.mouse.bar {
@@ -22207,55 +22368,104 @@ impl Window {
 
     /// The mouse left the window: any scroll bar it brought up goes.
     fn on_mouse_leave(&mut self) {
-        if let Some((id, _)) = self.mouse.bar.take() {
+        if let Some((id, ..)) = self.mouse.bar.take() {
             self.refresh(id);
         }
     }
 
-    /// A left press at client (x, y) in pane `id`: on its scroll bar, the
-    /// thumb starts a drag and the track above or below it turns a page.
-    /// False when the press is not on the bar.
+    /// A left press at client (x, y) in pane `id`: on a scroll bar, the
+    /// thumb starts a drag, and holding the track elsewhere glides the
+    /// view there (the thumb's middle to the mouse) over [`GLIDE_TIME`].
+    /// False when the press is not on a bar.
     fn bar_press(&mut self, id: PaneId, x: i32, y: i32) -> bool {
-        if !self.on_bar(id, x, y) {
+        let Some((axis, on_thumb)) = self.on_bar(id, x, y) else {
             return false;
-        }
+        };
         let dpi = self.dpi;
-        let Some(p) = self.panes.get_mut(&id) else {
+        let Some(p) = self.panes.get(&id) else {
             return false;
         };
-        let Some((_, thumb)) = p.scroll_bar(dpi) else {
+        let Some((track, thumb)) = p.bar(axis, dpi) else {
             return false;
         };
-        if y < thumb.y {
-            p.term.scroll_pages(1);
-        } else if y >= thumb.bottom() {
-            p.term.scroll_pages(-1);
-        } else {
-            self.capture(true);
+        let (at, start, len, size) = match axis {
+            BarAxis::Down => (y, track.y, track.h, thumb.h),
+            BarAxis::Across => (x, track.x, track.w, thumb.w),
+        };
+        self.capture(true);
+        if on_thumb {
+            let thumb_start = match axis {
+                BarAxis::Down => thumb.y,
+                BarAxis::Across => thumb.x,
+            };
             self.drag = Some(Drag::Scroll {
                 id,
-                grab: y - thumb.y,
+                axis,
+                grab: at - thumb_start,
             });
+        } else {
+            let (room, now) = p.bar_range(axis);
+            let back = scrollmark::back_at(at - start - size / 2, len, size, room);
+            self.glide = Some(Glide {
+                id,
+                axis,
+                from: now as f64,
+                to: (room - back) as f64,
+                start: Instant::now(),
+            });
+            self.drag = Some(Drag::Glide { id, axis });
+            // SAFETY: our own window.
+            unsafe { SetTimer(Some(self.hwnd), TIMER_GLIDE, GLIDE_TICK_MS, None) };
         }
         self.refresh(id);
         true
     }
 
-    /// Pane `id`'s scroll bar thumb dragged so that its top is at client
-    /// y `top`: the view follows, the live bottom at the track's end.
-    fn drag_bar(&mut self, id: PaneId, top: i32) {
+    /// Moves a gliding view one step; the glide ends once it arrived (or
+    /// its pane went).
+    fn glide_step(&mut self) {
+        let Some(glide) = &self.glide else {
+            self.end_glide();
+            return;
+        };
+        let (pos, done) = glide.at(Instant::now());
+        let (id, axis) = (glide.id, glide.axis);
+        let moved = self.panes.get_mut(&id).map(|p| p.set_bar_pos(axis, pos));
+        if moved == Some(true) {
+            self.refresh(id);
+        }
+        if done || moved.is_none() {
+            self.end_glide();
+        }
+    }
+
+    /// Stops a glide where it got to.
+    fn end_glide(&mut self) {
+        self.glide = None;
+        // SAFETY: our own window; a timer not set is no error worth seeing.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_GLIDE);
+        }
+    }
+
+    /// Pane `id`'s scroll bar thumb dragged so that its start is at
+    /// client `start` (y down the right edge, x across the bottom): the
+    /// view follows.
+    fn drag_bar(&mut self, id: PaneId, axis: BarAxis, start: i32) {
         let dpi = self.dpi;
         let Some(p) = self.panes.get_mut(&id) else {
             return;
         };
-        let Some((track, thumb)) = p.scroll_bar(dpi) else {
+        let Some((track, thumb)) = p.bar(axis, dpi) else {
             return;
         };
-        let back = scrollmark::back_at(top - track.y, track.h, thumb.h, p.term.history_len());
-        let delta = back as i64 - p.term.display_offset() as i64;
-        if delta != 0 {
-            p.term
-                .scroll_lines(delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+        let (from, len, size) = match axis {
+            BarAxis::Down => (track.y, track.h, thumb.h),
+            BarAxis::Across => (track.x, track.w, thumb.w),
+        };
+        let (room, _) = p.bar_range(axis);
+        let back = scrollmark::back_at(start - from, len, size, room);
+        if p.set_bar_pos(axis, room - back) {
             self.refresh(id);
         }
     }
@@ -22367,10 +22577,16 @@ impl Window {
                         self.update_menu_checks();
                     }
                 }
-                Drag::Scroll { id, grab } => {
-                    let (id, top) = (*id, y - *grab);
-                    self.drag_bar(id, top);
+                Drag::Scroll { id, axis, grab } => {
+                    let at = match axis {
+                        BarAxis::Down => y,
+                        BarAxis::Across => x,
+                    };
+                    let (id, axis, start) = (*id, *axis, at - *grab);
+                    self.drag_bar(id, axis, start);
                 }
+                // The view glides on to where the track was pressed.
+                Drag::Glide { .. } => {}
                 Drag::Pane { id, start, active } => {
                     if !*active
                         && ((x - start.0).abs() > DRAG_START_PX
@@ -22586,6 +22802,30 @@ impl Window {
         }
         self.refresh(id);
         None
+    }
+
+    /// A sideways wheel (tilting it, or two fingers on a touchpad) over a
+    /// pane whose long lines do not wrap: the view scrolls across, right
+    /// for a positive `delta`.
+    fn on_hwheel(&mut self, delta: i16, screen: (i32, i32)) {
+        let mut pt = POINT {
+            x: screen.0,
+            y: screen.1,
+        };
+        // SAFETY: our window and a local point.
+        let _ = unsafe { ScreenToClient(self.hwnd, &mut pt) };
+        let Spot::Pane(id) = self.spot(pt.x, pt.y) else {
+            return;
+        };
+        self.mouse.hwheel_rest += i32::from(delta);
+        let cols = self.mouse.hwheel_rest / WHEEL_PER_LINE;
+        self.mouse.hwheel_rest -= cols * WHEEL_PER_LINE;
+        if let Some(p) = self.panes.get_mut(&id)
+            && cols != 0
+        {
+            p.term.scroll_columns(cols.saturating_mul(2));
+            self.refresh(id);
+        }
     }
 
     /// Puts the IME's composition and candidate windows at the focused
@@ -23545,6 +23785,15 @@ impl Window {
                 self.update_menu_checks();
                 self.update_title();
                 self.refresh_chrome();
+            }
+            cmd::WORD_WRAP => {
+                let pane = self.focused_id();
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    let on = !p.term.wraps();
+                    p.term.set_wrap(on);
+                }
+                self.update_menu_checks();
+                self.refresh(pane);
             }
             cmd::BROADCAST_SKIP => {
                 let pane = self.focused_id();
@@ -24588,6 +24837,7 @@ impl Window {
                 (cmd::BROADCAST_TAB, self.broadcast == broadcast::Scope::Tab),
                 (cmd::BROADCAST_ALL, self.broadcast == broadcast::Scope::All),
                 (cmd::BROADCAST_SKIP, p.is_some_and(|p| p.no_broadcast)),
+                (cmd::WORD_WRAP, p.is_none_or(|p| p.term.wraps())),
                 (cmd::STANDBY_TOGGLE, self.standby.held.is_some()),
             ] {
                 CheckMenuItem(self.menu, id, (MF_BYCOMMAND | check(on)).0);
@@ -24654,6 +24904,10 @@ impl Window {
                 self.ws.all_panes().len() > 1 && !self.locked(pane),
             ),
             (cmd::SHOW_HIDDEN, !self.ws.hidden().is_empty()),
+            (
+                cmd::WORD_WRAP,
+                self.panes.get(&pane).is_some_and(word_wrap_applies),
+            ),
             (cmd::LAST_PANE, self.back_pane().is_some()),
             (cmd::LAST_PANE_PASTE, self.back_pane().is_some()),
             (cmd::NOTIFY_BELL, self.settings.notifications),
@@ -32568,6 +32822,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TIMER_GLIDE => {
+                with_window(Window::glide_step);
+                LRESULT(0)
+            }
             WM_TIMER if wparam.0 == TIMER_KEYGEN => {
                 let _ = KillTimer(Some(hwnd), TIMER_KEYGEN);
                 let made = with_window(Window::poll_keygen).flatten();
@@ -32809,6 +33067,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some(command) = with_window(|w| w.on_wheel(delta, at, mods)).flatten() {
                     run_command(hwnd, command);
                 }
+                LRESULT(0)
+            }
+            WM_MOUSEHWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+                let at = lparam_point(lparam);
+                with_window(|w| w.on_hwheel(delta, at));
                 LRESULT(0)
             }
             WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => {
@@ -33072,6 +33336,27 @@ fn workspace_destination(name: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glide_eases_in_and_out_over_two_seconds() {
+        assert!(ease_in_out(0.0).abs() < 1e-9);
+        assert!((ease_in_out(0.5) - 0.5).abs() < 1e-9);
+        assert!((ease_in_out(1.0) - 1.0).abs() < 1e-9);
+        // Slow at both ends, fastest in the middle.
+        assert!(ease_in_out(0.1) < 0.1 && ease_in_out(0.9) > 0.9);
+        let start = Instant::now();
+        let glide = Glide {
+            id: 0,
+            axis: BarAxis::Down,
+            from: 100.0,
+            to: 0.0,
+            start,
+        };
+        assert_eq!(glide.at(start), (100, false));
+        assert_eq!(glide.at(start + GLIDE_TIME / 2), (50, false));
+        assert_eq!(glide.at(start + GLIDE_TIME), (0, true));
+        assert_eq!(glide.at(start + GLIDE_TIME * 2), (0, true));
+    }
 
     #[test]
     fn agent_route_tells_host_key_aliases_apart() {

@@ -400,7 +400,12 @@ impl Terminal {
 
     /// The last row with text at or above `line`, not above `floor`.
     fn last_text_row(&self, mut line: Line, floor: Line) -> Line {
-        while line > floor && self.row_text(line, 0, self.cols()).trim().is_empty() {
+        while line > floor
+            && self
+                .row_text(line, 0, self.term.columns())
+                .trim()
+                .is_empty()
+        {
             line -= 1;
         }
         line
@@ -423,7 +428,7 @@ impl Terminal {
             return None;
         }
         let end = self.last_text_row(end, start);
-        let empty = end == start && self.row_text(end, 0, self.cols()).trim().is_empty();
+        let empty = end == start && self.row_text(end, 0, self.term.columns()).trim().is_empty();
         (!empty).then_some(end)
     }
 
