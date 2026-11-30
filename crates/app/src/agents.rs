@@ -315,6 +315,84 @@ fn yes_no(bottom: &[String], context: Vec<String>) -> Option<Question> {
     })
 }
 
+/// How often the Agent dashboard looks up an agent's git branch again,
+/// while it shows.
+pub const BRANCH_EVERY: Duration = Duration::from_secs(30);
+/// A branch name is cut to this many cells.
+const MAX_BRANCH: usize = 60;
+/// More than this of the branch command's output is never read.
+pub const MAX_BRANCH_OUTPUT: usize = 4096;
+/// Ports the dashboard keeps per agent: the last ones it printed.
+pub const MAX_PORTS: usize = 4;
+
+/// The branch command run on an agent's server for the Agent dashboard:
+/// it reads the agent's folder on its standard input (as
+/// [`crate::diff::input`] writes it, so nothing in the name reaches a
+/// shell as code) and says the branch checked out there, or the commit
+/// of a detached head, and nothing outside a git repository. Read-only.
+/// As [`crate::diff::command`]: one line, no single quote, no `!`.
+pub fn branch_command() -> Vec<u8> {
+    let script = [
+        "IFS= read -r d || exit 0",
+        "command -v git >/dev/null 2>&1 || exit 0",
+        "cd -- \"$d\" 2>/dev/null || exit 0",
+        "if b=$(git symbolic-ref -q --short HEAD 2>/dev/null); then \
+         printf \"@ferossh-branch b %s\\n\" \"$b\"; \
+         elif c=$(git rev-parse -q --short --verify HEAD 2>/dev/null); then \
+         printf \"@ferossh-branch d %s\\n\" \"$c\"; fi",
+        "exit 0",
+    ]
+    .join("; ");
+    format!("exec sh -c '{script}'").into_bytes()
+}
+
+/// What [`branch_command`] said: `main`, or `detached at 1a2b3c4`, made
+/// visible and cut short; `None` outside a git repository.
+pub fn parse_branch(out: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(out);
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("@ferossh-branch "))?;
+    let (kind, rest) = line.split_once(' ')?;
+    let name = crate::diff::clean(rest.trim());
+    if name.trim().is_empty() {
+        return None;
+    }
+    let name = match kind {
+        "b" => name,
+        "d" => format!("detached at {name}"),
+        _ => return None,
+    };
+    Some(crate::tabstrip::fit(&name, MAX_BRANCH))
+}
+
+/// Notes port `port`, printed by an agent pane, in `ports`: the last
+/// [`MAX_PORTS`] printed, newest last, each once. Whether it changed.
+pub fn note_port(ports: &mut Vec<u16>, port: u16) -> bool {
+    if ports.last() == Some(&port) {
+        return false;
+    }
+    ports.retain(|&p| p != port);
+    ports.push(port);
+    if ports.len() > MAX_PORTS {
+        ports.remove(0);
+    }
+    true
+}
+
+/// The ports as the dashboard says them: `ports 5173, 3000`.
+pub fn ports_text(ports: &[u16]) -> Option<String> {
+    if ports.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = ports.iter().rev().map(u16::to_string).collect();
+    Some(format!(
+        "{} {}",
+        if ports.len() == 1 { "port" } else { "ports" },
+        list.join(", ")
+    ))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -615,5 +693,51 @@ mod tests {
             last_line(&[long]).map(|l| l.chars().count()),
             Some(LAST_LINE)
         );
+    }
+
+    #[test]
+    fn the_branch_command_is_one_quoted_line() {
+        let c = String::from_utf8(branch_command()).unwrap_or_default();
+        let inner = c
+            .strip_prefix("exec sh -c '")
+            .and_then(|r| r.strip_suffix('\''));
+        assert!(inner.is_some_and(|i| !i.contains('\'') && !i.contains('!') && !i.contains('\n')));
+    }
+
+    #[test]
+    fn reads_the_branch_and_a_detached_head() {
+        assert_eq!(
+            parse_branch(b"@ferossh-branch b feature/x\n").as_deref(),
+            Some("feature/x")
+        );
+        assert_eq!(
+            parse_branch(b"motd\n@ferossh-branch d 1a2b3c4\n").as_deref(),
+            Some("detached at 1a2b3c4")
+        );
+        assert_eq!(parse_branch(b""), None);
+        assert_eq!(parse_branch(b"@ferossh-branch b \n"), None);
+        assert_eq!(parse_branch(b"@ferossh-branch x y\n"), None);
+        // The server's text is made visible and cut short.
+        let shown = parse_branch(b"@ferossh-branch b a\x1b[31mb\n").unwrap_or_default();
+        assert!(!shown.contains('\x1b'));
+        let long = format!("@ferossh-branch b {}\n", "z".repeat(200));
+        assert!(parse_branch(long.as_bytes()).is_some_and(|b| b.chars().count() <= MAX_BRANCH));
+    }
+
+    #[test]
+    fn keeps_the_last_ports_printed() {
+        let mut ports = Vec::new();
+        assert!(note_port(&mut ports, 5173));
+        assert!(!note_port(&mut ports, 5173));
+        assert!(note_port(&mut ports, 3000));
+        assert_eq!(ports_text(&ports).as_deref(), Some("ports 3000, 5173"));
+        assert!(note_port(&mut ports, 5173));
+        assert_eq!(ports, [3000, 5173]);
+        for p in 1..=5 {
+            note_port(&mut ports, p);
+        }
+        assert_eq!(ports, [2, 3, 4, 5]);
+        assert_eq!(ports_text(&[8080]).as_deref(), Some("port 8080"));
+        assert_eq!(ports_text(&[]), None);
     }
 }

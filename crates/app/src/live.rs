@@ -107,8 +107,13 @@ pub struct Agent {
     pub waited: Option<std::time::Duration>,
     /// What it last said ([`crate::agents::last_line`]).
     pub last: Option<String>,
-    /// The branch of its own worktree, when it was started in one.
+    /// The git branch it works on: its own worktree's, or the one its
+    /// folder has checked out, as last looked up.
     pub branch: Option<String>,
+    /// The web server ports it printed lately: `ports 5173, 3000`.
+    pub ports: Option<String>,
+    /// Its latest notification, with its time: `14:05 Needs your input`.
+    pub note: Option<String>,
 }
 
 impl Agent {
@@ -639,7 +644,9 @@ impl LiveView {
                                 branch.as_deref(),
                                 host,
                                 since,
+                                a.ports.as_deref(),
                                 s.command.as_deref(),
+                                a.note.as_deref(),
                                 a.last.as_deref(),
                             ]
                             .into_iter()
@@ -739,6 +746,8 @@ mod tests {
             waited: None,
             last: None,
             branch: None,
+            ports: None,
+            note: None,
         });
         let mut v = LiveView::default();
         let rows = v.rows(&all);
@@ -782,6 +791,8 @@ mod tests {
             waited: None,
             last: Some("Bye".into()),
             branch: None,
+            ports: None,
+            note: None,
         });
         all[1].state = LiveState::Connected;
         let mut v = LiveView::default();
@@ -804,6 +815,8 @@ mod tests {
             waited: waited.map(std::time::Duration::from_secs),
             last: Some(last.into()),
             branch: None,
+            ports: None,
+            note: None,
         };
         all[0].agent = Some(agent("codex", "working", "2 min", None, "Running tests"));
         all[1].agent = Some(agent(
@@ -848,6 +861,17 @@ mod tests {
         assert_eq!(
             rows[2].details,
             "branch codex-2 \u{b7} 2 min \u{b7} Running tests"
+        );
+        // The ports it printed and its latest notification come before
+        // its last line.
+        if let Some(a) = all[0].agent.as_mut() {
+            a.ports = Some("port 5173".into());
+            a.note = Some("14:05 Build done".into());
+        }
+        let rows = v.rows(&all);
+        assert_eq!(
+            rows[2].details,
+            "branch codex-2 \u{b7} 2 min \u{b7} port 5173 \u{b7} 14:05 Build done \u{b7} Running tests"
         );
         v.set_query("is:agent codex-2");
         assert_eq!(v.rows(&all).len(), 1);

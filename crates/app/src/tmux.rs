@@ -187,6 +187,10 @@ pub enum Action {
     /// [`Tmux::ask_worktree_dir`]: make a worktree of its repository.
     /// `None` when tmux did not say: one answer per ask, in order.
     WorktreeDir { native: Native, dir: Option<String> },
+    /// Native pane `native`'s directory, as asked by
+    /// [`Tmux::ask_branch_dir`]: look up the git branch there for the
+    /// Agent dashboard. Nothing comes when tmux did not say.
+    BranchDir { native: Native, dir: String },
 }
 
 /// Where a window made from a native action goes.
@@ -233,6 +237,8 @@ enum Tag {
     DiffDirHere(Native),
     /// A pane's directory, to make an agent's worktree from.
     WorktreeDirHere(Native),
+    /// A pane's directory, to look up its git branch.
+    BranchDirHere(Native),
     Sessions,
     NewSession,
     /// The prefix keys and base index, for tmux keybindings.
@@ -1923,6 +1929,19 @@ impl Tmux {
                     out.push(Action::StartDir(dir.to_owned()));
                 }
             }
+            Tag::BranchDirHere(native) => {
+                let dir = lines
+                    .first()
+                    .map(|l| String::from_utf8_lossy(l).into_owned())
+                    .unwrap_or_default();
+                let dir = dir.trim_end_matches(['\r', '\n']);
+                if ok && !dir.is_empty() {
+                    out.push(Action::BranchDir {
+                        native,
+                        dir: dir.to_owned(),
+                    });
+                }
+            }
             Tag::DiffDirHere(native) | Tag::WorktreeDirHere(native) => {
                 let worktree = matches!(tag, Tag::WorktreeDirHere(_));
                 // Spaces are part of a folder's name: only the line end
@@ -2940,6 +2959,20 @@ impl Tmux {
             self.send(
                 &format!("display-message -p -t %{p} '#{{pane_current_path}}'"),
                 Tag::DiffDirHere(native),
+                &mut out,
+            );
+        }
+        out
+    }
+
+    /// Asks tmux which directory native pane `native` is in, to look up
+    /// its git branch; the answer comes back as [`Action::BranchDir`].
+    pub fn ask_branch_dir(&mut self, native: Native) -> Vec<Action> {
+        let mut out = Vec::new();
+        if let Some(p) = self.pane_of(native) {
+            self.send(
+                &format!("display-message -p -t %{p} '#{{pane_current_path}}'"),
+                Tag::BranchDirHere(native),
                 &mut out,
             );
         }
@@ -4573,6 +4606,23 @@ mod tests {
         );
         assert!(a.iter().any(|x| matches!(x, Action::Notice(_))), "{a:?}");
         assert!(t.ask_diff_dir(999).is_empty());
+        // The Agent dashboard's branch look-up asks the same; an empty
+        // answer gives nothing (it looks again later).
+        assert_eq!(writes(&t.ask_branch_dir(a0)), ask);
+        assert_eq!(writes(&t.ask_branch_dir(a0)), ask);
+        let mut input = reply(15, &["/srv/my ##1".into()]);
+        input.extend(reply(16, &[]));
+        let a = t.feed(&mut ws, &input);
+        assert_eq!(
+            a.iter()
+                .filter(|x| matches!(x, Action::BranchDir { .. }))
+                .collect::<Vec<_>>(),
+            [&Action::BranchDir {
+                native: a0,
+                dir: "/srv/my ##1".into()
+            }]
+        );
+        assert!(t.ask_branch_dir(999).is_empty());
     }
 
     #[test]
