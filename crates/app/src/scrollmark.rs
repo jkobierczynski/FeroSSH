@@ -1,6 +1,9 @@
 //! The scroll position mark: a thin bar at a pane's right edge, shown only
 //! while the view is scrolled back. Its length is the share of the history
 //! in view, its place where that view sits.
+//!
+//! With the mouse at the pane's right edge it grows into a see-through
+//! scroll bar ([`bar`]) that a drag or a click moves through the history.
 
 /// Where the mark goes along a track `len` pixels long, as (offset, length)
 /// from the track's start, or `None` at the live bottom (or with no
@@ -8,7 +11,16 @@
 /// `back` how far the view is scrolled back. The mark is at least `min`
 /// pixels long so that it stays visible in a long history.
 pub fn thumb(len: i32, rows: usize, history: usize, back: usize, min: i32) -> Option<(i32, i32)> {
-    if back == 0 || history == 0 || rows == 0 || len <= 0 {
+    if back == 0 {
+        return None;
+    }
+    bar(len, rows, history, back, min)
+}
+
+/// The scroll bar's thumb, as [`thumb`] but also at the live bottom: the
+/// bar shows whenever there is history to scroll through.
+pub fn bar(len: i32, rows: usize, history: usize, back: usize, min: i32) -> Option<(i32, i32)> {
+    if history == 0 || rows == 0 || len <= 0 {
         return None;
     }
     let back = back.min(history);
@@ -22,9 +34,47 @@ pub fn thumb(len: i32, rows: usize, history: usize, back: usize, min: i32) -> Op
     Some((offset, size))
 }
 
+/// How far back to scroll so that the thumb's top sits `offset` pixels
+/// down a track `len` long, the thumb being `size` long: the inverse of
+/// [`bar`]. Above the track is the oldest line, below it the live bottom.
+pub fn back_at(offset: i32, len: i32, size: i32, history: usize) -> usize {
+    let room = len - size;
+    if room <= 0 || history == 0 {
+        return 0;
+    }
+    let at = f64::from(offset.clamp(0, room)) / f64::from(room);
+    history - (at * history as f64).round() as usize
+}
+
 #[cfg(test)]
 mod tests {
-    use super::thumb;
+    use super::{back_at, bar, thumb};
+
+    #[test]
+    fn bar_shows_at_the_bottom_too() {
+        assert_eq!(bar(480, 24, 24, 0, 8), Some((240, 240)));
+        assert_eq!(bar(480, 24, 0, 0, 8), None);
+    }
+
+    #[test]
+    fn back_at_inverts_the_bar() {
+        for back in [0, 1, 7, 500, 999, 1000] {
+            let bar = bar(400, 24, 1000, back, 8);
+            assert!(bar.is_some(), "no bar at {back}");
+            let (offset, size) = bar.unwrap_or_default();
+            let got = back_at(offset, 400, size, 1000);
+            // A pixel covers several lines of a long history.
+            assert!(
+                got.abs_diff(back) <= 1000 / (400 - size) as usize + 1,
+                "{back} -> {got}"
+            );
+        }
+        // Past either end of the track: the oldest line, the live bottom.
+        assert_eq!(back_at(-50, 400, 40, 1000), 1000);
+        assert_eq!(back_at(999, 400, 40, 1000), 0);
+        // A thumb as long as the track cannot move.
+        assert_eq!(back_at(10, 400, 400, 1000), 0);
+    }
 
     #[test]
     fn hidden_at_the_bottom_and_without_history() {

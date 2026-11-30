@@ -43,7 +43,7 @@ use ferossh_ipc::{
     X11Auth,
 };
 use ferossh_render::{
-    CellMetrics, Cursor, FontSpec, Frame, Grid, PaneView, PixelRect, Renderer, Rgb, Theme,
+    CellMetrics, Cursor, FontSpec, Frame, Grid, Overlay, PaneView, PixelRect, Renderer, Rgb, Theme,
     ThemeGroup,
 };
 use ferossh_sftp::{Remote, names};
@@ -81,6 +81,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NEXT, VK_OEM_2, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
     VK_UP,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP, ShellExecuteW,
 };
@@ -199,6 +200,13 @@ const PADDING_DIP: i32 = 4;
 const MARK_WIDTH_DIP: i32 = 3;
 const MARK_INSET_DIP: i32 = 1;
 const MARK_MIN_DIP: i32 = 12;
+/// The hover scroll bar's width and its gap to the pane's right edge, and
+/// how far in from that edge the mouse brings it up, in DIPs.
+const BAR_WIDTH_DIP: i32 = 8;
+const BAR_INSET_DIP: i32 = 2;
+const BAR_ZONE_DIP: i32 = 12;
+/// `WM_MOUSELEAVE` (the windows crate keeps it with the controls).
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Space around the tab strip's and side pane's text, in DIPs.
 const CHROME_PADDING_DIP: i32 = 3;
 /// Extra pixels either side of a divider that still grab it, in DIPs.
@@ -1180,6 +1188,8 @@ struct Pane {
     /// Where the scroll mark was last drawn, so moving or hiding it can
     /// repaint the rows it covered.
     mark: Option<Rect>,
+    /// The hover scroll bar as last drawn, likewise.
+    overlays: Vec<Overlay>,
     /// Where the marks beside failed commands were last drawn, likewise.
     fails: Vec<Rect>,
     /// A remote desktop shown instead of the terminal, which then only
@@ -1252,6 +1262,34 @@ impl Pane {
         let w = scale(MARK_WIDTH_DIP, dpi).max(2);
         let right = self.rect.right() - scale(MARK_INSET_DIP, dpi).max(1);
         Some(Rect::new(right - w, oy + offset, w, size))
+    }
+
+    /// The hover scroll bar: its track down the right edge beside the
+    /// rows, and the thumb in it. None without history to scroll through
+    /// (the alternate screen has none) or over a remote desktop.
+    fn scroll_bar(&self, dpi: u32) -> Option<(Rect, Rect)> {
+        if self.desktop.as_ref().is_some_and(|d| d.running()) {
+            return None;
+        }
+        let (_, oy) = self.origin(dpi);
+        let rows = self.grid.rows();
+        let len = (rows as i32 * self.metrics.height as i32).min(self.rect.bottom() - oy);
+        let (offset, size) = scrollmark::bar(
+            len,
+            rows,
+            self.term.history_len(),
+            self.term.display_offset(),
+            scale(MARK_MIN_DIP, dpi),
+        )?;
+        let w = scale(BAR_WIDTH_DIP, dpi).max(4);
+        let x = self.rect.right() - scale(BAR_INSET_DIP, dpi).max(1) - w;
+        Some((Rect::new(x, oy, w, len), Rect::new(x, oy + offset, w, size)))
+    }
+
+    /// Whether a client point is near enough the right edge to bring up
+    /// the scroll bar.
+    fn in_bar_zone(&self, x: i32, y: i32, dpi: u32) -> bool {
+        self.rect.contains(x, y) && x >= self.rect.right() - scale(BAR_ZONE_DIP, dpi)
     }
 
     /// The marks beside the commands that failed (OSC 133 exit code
@@ -1389,6 +1427,9 @@ struct Mouse {
     wheel_rest: i32,
     /// The last point seen in the client, for the mouse cursor shape.
     at: (i32, i32),
+    /// The pane whose scroll bar the mouse brought up, and whether it is
+    /// over the thumb.
+    bar: Option<(PaneId, bool)>,
 }
 
 /// What a mouse drag moves.
@@ -1416,6 +1457,8 @@ enum Drag {
         start: (i32, i32),
         active: bool,
     },
+    /// A scroll bar's thumb in pane `id`, held `grab` pixels below its top.
+    Scroll { id: PaneId, grab: i32 },
 }
 
 /// What the side pane shows.
@@ -3588,6 +3631,7 @@ fn new_pane(
         cwd_reported: false,
         prompt_host: None,
         mark: None,
+        overlays: Vec::new(),
         fails: Vec::new(),
         desktop: None,
         no_broadcast: false,
@@ -15066,6 +15110,7 @@ impl Window {
             }
             self.draw_ghost(id);
         }
+        let overlays = self.bar_overlays(id);
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };
@@ -15076,7 +15121,27 @@ impl Window {
         }
         // A moved or hidden mark: repaint the rows under where it was and
         // where it goes; the mark itself is drawn over them as a fill.
-        let mark = pane.scroll_mark(self.dpi);
+        // The scroll bar, when up, stands in for the mark.
+        let mark = if overlays.is_empty() {
+            pane.scroll_mark(self.dpi)
+        } else {
+            None
+        };
+        if overlays != pane.overlays {
+            // See-through, so drawn only over freshly painted rows: every
+            // row under where it was or goes is painted again.
+            let (_, oy) = pane.origin(self.dpi);
+            let ch = pane.metrics.height.max(1) as i32;
+            let last = pane.grid.rows().saturating_sub(1);
+            for o in pane.overlays.iter().chain(&overlays) {
+                let first = ((o.rect.top - oy) / ch).max(0) as usize;
+                let end = ((o.rect.bottom - 1 - oy) / ch).max(0) as usize;
+                for y in first.min(last)..=end.min(last) {
+                    pane.grid.mark_dirty(y);
+                }
+            }
+            pane.overlays = overlays;
+        }
         if mark != pane.mark {
             let (_, oy) = pane.origin(self.dpi);
             let ch = pane.metrics.height.max(1) as i32;
@@ -16028,6 +16093,7 @@ impl Window {
         }
         for id in self.visible_ids() {
             if let Some(p) = self.panes.get(&id)
+                && p.overlays.is_empty()
                 && let Some(m) = p.scroll_mark(self.dpi)
             {
                 out.push((pixel(m), p.mark_colour()));
@@ -16222,6 +16288,7 @@ impl Window {
                 full,
                 image: p.image(),
                 ligatures: self.settings.font_ligatures,
+                overlays: &p.overlays,
             });
         }
         // Port-forward previews, over their panes' top right corner.
@@ -16239,6 +16306,7 @@ impl Window {
                 full: true,
                 image: None,
                 ligatures: false,
+                overlays: &[],
             });
         }
         if let Some(s) = self.areas.strip {
@@ -16252,6 +16320,7 @@ impl Window {
                 full: true,
                 image: None,
                 ligatures: false,
+                overlays: &[],
             });
         }
         if let Some(s) = self.areas.status {
@@ -16265,6 +16334,7 @@ impl Window {
                 full: true,
                 image: None,
                 ligatures: false,
+                overlays: &[],
             });
         }
         if let Some(s) = self.areas.side {
@@ -16278,6 +16348,7 @@ impl Window {
                 full,
                 image: None,
                 ligatures: false,
+                overlays: &[],
             });
         }
         let result = self.renderer.draw(&views, &fills, self.dpi);
@@ -21732,7 +21803,7 @@ impl Window {
                 } => IDC_SIZENS,
                 Drag::Pane { active: true, .. } | Drag::Tab { out: true, .. } => IDC_SIZEALL,
                 Drag::Pane { .. } => IDC_IBEAM,
-                Drag::Tab { .. } => IDC_ARROW,
+                Drag::Tab { .. } | Drag::Scroll { .. } => IDC_ARROW,
             };
         }
         match self.spot(x, y) {
@@ -21740,6 +21811,7 @@ impl Window {
             Spot::Divider(d) if d.axis == Axis::Row => IDC_SIZEWE,
             Spot::Divider(_) => IDC_SIZENS,
             Spot::Pane(id) if self.preview_hit(id, x, y).is_some() => IDC_HAND,
+            Spot::Pane(id) if self.on_bar(id, x, y) => IDC_ARROW,
             Spot::Pane(_) => IDC_IBEAM,
             _ => IDC_ARROW,
         }
@@ -21974,6 +22046,9 @@ impl Window {
                     });
                     return None;
                 }
+                if button == MouseButton::Left && self.bar_press(id, x, y) {
+                    return None;
+                }
                 self.mouse.pane = Some(id);
                 self.pane_button(id, button, true, (x, y), mods)
             }
@@ -21983,6 +22058,12 @@ impl Window {
 
     /// Finishes a drag.
     fn end_drag(&mut self, drag: Drag, (x, y): (i32, i32)) -> Option<Command> {
+        if let Drag::Scroll { id, .. } = drag {
+            // Back to the hover look, or gone if the mouse left the edge.
+            self.hover_bar(x, y);
+            self.refresh(id);
+            return None;
+        }
         if let Drag::Tab {
             index, out: true, ..
         } = drag
@@ -22042,6 +22123,140 @@ impl Window {
         match self.strip_layout.hit(col)? {
             Hit::Tab(i) | Hit::Close(i) => Some(i),
             Hit::NewTab => None,
+        }
+    }
+
+    /// The hover scroll bar's shapes for pane `id` as they should look now:
+    /// none unless the mouse brought it up or drags its thumb.
+    fn bar_overlays(&self, id: PaneId) -> Vec<Overlay> {
+        let (hot, held) = match (&self.drag, self.mouse.bar) {
+            (Some(Drag::Scroll { id: d, .. }), _) if *d == id => (true, true),
+            (_, Some((b, thumb))) if b == id => (thumb, false),
+            _ => return Vec::new(),
+        };
+        let Some(p) = self.panes.get(&id) else {
+            return Vec::new();
+        };
+        let Some((track, thumb)) = p.scroll_bar(self.dpi) else {
+            return Vec::new();
+        };
+        let ink = p.theme.foreground;
+        let thumb_alpha = match (held, hot) {
+            (true, _) => 0.55,
+            (_, true) => 0.45,
+            _ => 0.3,
+        };
+        vec![
+            Overlay {
+                rect: pixel(track),
+                colour: ink,
+                alpha: 0.1,
+            },
+            Overlay {
+                rect: pixel(thumb),
+                colour: ink,
+                alpha: thumb_alpha,
+            },
+        ]
+    }
+
+    /// Whether client (x, y) is on pane `id`'s scroll bar (shown or not).
+    fn on_bar(&self, id: PaneId, x: i32, y: i32) -> bool {
+        self.panes.get(&id).is_some_and(|p| {
+            p.in_bar_zone(x, y, self.dpi)
+                && p.scroll_bar(self.dpi)
+                    .is_some_and(|(t, _)| y >= t.y && y < t.bottom())
+        })
+    }
+
+    /// Brings up, updates or hides the scroll bar for the mouse at client
+    /// (x, y) with no button held. True when the mouse is on a bar.
+    fn hover_bar(&mut self, x: i32, y: i32) -> bool {
+        let now = match self.spot(x, y) {
+            Spot::Pane(id) if self.on_bar(id, x, y) => {
+                let thumb = self
+                    .panes
+                    .get(&id)
+                    .and_then(|p| p.scroll_bar(self.dpi))
+                    .is_some_and(|(_, t)| y >= t.y && y < t.bottom());
+                Some((id, thumb))
+            }
+            _ => None,
+        };
+        if now != self.mouse.bar {
+            let before = std::mem::replace(&mut self.mouse.bar, now);
+            if before.is_none() {
+                // To hide it again when the mouse leaves the window.
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: valid struct for our own window.
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            for id in [before, now].into_iter().flatten().map(|b| b.0) {
+                self.refresh(id);
+            }
+        }
+        now.is_some()
+    }
+
+    /// The mouse left the window: any scroll bar it brought up goes.
+    fn on_mouse_leave(&mut self) {
+        if let Some((id, _)) = self.mouse.bar.take() {
+            self.refresh(id);
+        }
+    }
+
+    /// A left press at client (x, y) in pane `id`: on its scroll bar, the
+    /// thumb starts a drag and the track above or below it turns a page.
+    /// False when the press is not on the bar.
+    fn bar_press(&mut self, id: PaneId, x: i32, y: i32) -> bool {
+        if !self.on_bar(id, x, y) {
+            return false;
+        }
+        let dpi = self.dpi;
+        let Some(p) = self.panes.get_mut(&id) else {
+            return false;
+        };
+        let Some((_, thumb)) = p.scroll_bar(dpi) else {
+            return false;
+        };
+        if y < thumb.y {
+            p.term.scroll_pages(1);
+        } else if y >= thumb.bottom() {
+            p.term.scroll_pages(-1);
+        } else {
+            self.capture(true);
+            self.drag = Some(Drag::Scroll {
+                id,
+                grab: y - thumb.y,
+            });
+        }
+        self.refresh(id);
+        true
+    }
+
+    /// Pane `id`'s scroll bar thumb dragged so that its top is at client
+    /// y `top`: the view follows, the live bottom at the track's end.
+    fn drag_bar(&mut self, id: PaneId, top: i32) {
+        let dpi = self.dpi;
+        let Some(p) = self.panes.get_mut(&id) else {
+            return;
+        };
+        let Some((track, thumb)) = p.scroll_bar(dpi) else {
+            return;
+        };
+        let back = scrollmark::back_at(top - track.y, track.h, thumb.h, p.term.history_len());
+        let delta = back as i64 - p.term.display_offset() as i64;
+        if delta != 0 {
+            p.term
+                .scroll_lines(delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+            self.refresh(id);
         }
     }
 
@@ -22152,6 +22367,10 @@ impl Window {
                         self.update_menu_checks();
                     }
                 }
+                Drag::Scroll { id, grab } => {
+                    let (id, top) = (*id, y - *grab);
+                    self.drag_bar(id, top);
+                }
                 Drag::Pane { id, start, active } => {
                     if !*active
                         && ((x - start.0).abs() > DRAG_START_PX
@@ -22176,6 +22395,11 @@ impl Window {
                     }
                 }
             }
+            return;
+        }
+        // Near a pane's right edge with no button held: its scroll bar,
+        // and the host does not see the motion.
+        if self.mouse.pane.is_none() && self.hover_bar(x, y) {
             return;
         }
         // Motion goes to the pane holding the button, or the one under the
@@ -32562,6 +32786,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let at = lparam_point(lparam);
                 let mods = mouse_mods(wparam);
                 with_window(|w| w.on_mouse_move(at, mods));
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_window(Window::on_mouse_leave);
                 LRESULT(0)
             }
             WM_SETCURSOR if loword(lparam.0 as usize) == HTCLIENT => {
