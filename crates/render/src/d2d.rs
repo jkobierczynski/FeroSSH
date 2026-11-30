@@ -111,6 +111,20 @@ pub struct PaneView<'a> {
     /// Join programming ligatures (`->`, `!=`, `===`) in fonts that have
     /// them. Cells keep their places; see [`crate::ligature`].
     pub ligatures: bool,
+    /// See-through shapes over the rows (the hover scroll bar). Each is
+    /// drawn only over the rows this frame repaints, which always start
+    /// from a clean background: so a shape never darkens by being drawn
+    /// twice. Whoever moves one repaints the rows it left and enters.
+    pub overlays: &'a [Overlay],
+}
+
+/// A see-through rectangle over a pane's rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlay {
+    pub rect: PixelRect,
+    pub colour: Rgb,
+    /// 0 (invisible) to 1 (opaque).
+    pub alpha: f32,
 }
 
 /// Result of a draw call.
@@ -1358,6 +1372,27 @@ fn draw_pane(
             unsafe {
                 brush.SetColor(&color(theme.cursor));
                 rt.DrawRectangle(&outline, brush, 1.0, None::<&ID2D1StrokeStyle>);
+            }
+        }
+    }
+    // See-through shapes, only over the rows just repainted.
+    for o in pane.overlays {
+        for (y, _) in rows {
+            let top = oy + *y as f32 * ch;
+            let (t, b) = (
+                (o.rect.top as f32).max(top),
+                (o.rect.bottom as f32).min(top + ch),
+            );
+            if t >= b {
+                continue;
+            }
+            let r = rect(o.rect.left as f32, t, o.rect.right as f32, b);
+            // SAFETY: drawing calls inside the caller's BeginDraw.
+            unsafe {
+                brush.SetColor(&color(o.colour));
+                brush.SetOpacity(o.alpha.clamp(0.0, 1.0));
+                rt.FillRectangle(&r, brush);
+                brush.SetOpacity(1.0);
             }
         }
     }

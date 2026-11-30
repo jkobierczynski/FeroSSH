@@ -956,7 +956,7 @@ Each picture is decoded by FeroSSH's own small decoders, in safe Rust and fuzz-t
 | Jump to the previous / next command | Ctrl+Shift+Up / Ctrl+Shift+Down (needs [shell integration](#shell-integration-prompt-marks)) |
 | Select or copy a command's output | Edit > Select command output, Edit > Copy last command's output (same) |
 
-While you are scrolled back, a thin bar at the right edge shows where you are. Edit > Copy on select and Edit > Right-click pastes turn on the PuTTY habits. Scrollback is 10,000 lines unless you change it (`Scrollback`); Edit > Clear scrollback forgets it.
+While you are scrolled back, a thin bar at the right edge shows where you are. Move the mouse to a pane's right edge and a see-through scroll bar comes up: drag its thumb through the scrollback (down to the bottom to follow the output again), or click above or below the thumb to turn a page. It goes again when the mouse leaves the edge. Edit > Copy on select and Edit > Right-click pastes turn on the PuTTY habits. Scrollback is 10,000 lines unless you change it (`Scrollback`); Edit > Clear scrollback forgets it.
 
 ## Shell integration (prompt marks)
 
