@@ -43,8 +43,8 @@ use ferossh_ipc::{
     X11Auth,
 };
 use ferossh_render::{
-    CellMetrics, Cursor, FontSpec, Frame, Grid, Overlay, PaneView, PixelRect, Renderer, Rgb, Theme,
-    ThemeGroup,
+    CellMetrics, Cursor, FontSpec, Frame, Grid, Overlay, PaneView, PixelRect, PlacedPicture,
+    Renderer, Rgb, Theme, ThemeGroup,
 };
 use ferossh_sftp::{Remote, names};
 use ferossh_term::cast::{Cast, CastHeader, CastWriter, Play, Player, clock_text};
@@ -1211,6 +1211,12 @@ struct Pane {
     mark: Option<Rect>,
     /// The hover scroll bar as last drawn, likewise.
     overlays: Vec<Overlay>,
+    /// The picture selected with a click and the pictures zoomed with
+    /// Ctrl+wheel ([`crate::picture_zoom`]).
+    pictures: crate::picture_zoom::Pictures,
+    /// Those pictures as last drawn, so that moving one repaints the rows
+    /// it covered.
+    placed: Vec<PlacedPicture>,
     /// Where the marks beside failed commands were last drawn, likewise.
     fails: Vec<Rect>,
     /// A remote desktop shown instead of the terminal, which then only
@@ -1388,6 +1394,44 @@ impl Pane {
                 BarAxis::Down => right,
                 BarAxis::Across => !right && y >= self.rows_bottom(dpi) - zone,
             }
+    }
+
+    /// The pictures drawn apart from their cells (zoomed or selected),
+    /// as the renderer takes them.
+    fn placed_pictures(&self, dpi: u32) -> Vec<PlacedPicture> {
+        let cell = (self.metrics.width.max(1), self.metrics.height.max(1));
+        self.pictures
+            .placed(&self.grid, self.origin(dpi), cell)
+            .into_iter()
+            .map(|(key, r, selected)| PlacedPicture {
+                key,
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+                outline: selected.then_some(self.theme.cursor),
+            })
+            .collect()
+    }
+
+    /// The picture under (`x`, `y`): one drawn apart from its cells
+    /// (zoomed or selected) first, as it is drawn on top, then the one
+    /// whose cell it is.
+    fn picture_key_at(
+        &self,
+        dpi: u32,
+        (x, y): (i32, i32),
+        (col, row): (usize, usize),
+    ) -> Option<u32> {
+        let cell = (self.metrics.width.max(1), self.metrics.height.max(1));
+        let point = (x as f32, y as f32);
+        self.pictures
+            .hit(&self.grid, self.origin(dpi), cell, point)
+            .or_else(|| {
+                let drawn = self.grid.cell(col, row).and_then(|c| c.picture);
+                drawn.map(|p| p.key)
+            })
+            .or_else(|| self.term.picture_at(col, row).map(|p| p.key))
     }
 
     /// The marks beside the commands that failed (OSC 133 exit code
@@ -3782,6 +3826,8 @@ fn new_pane(
         prompt_host: None,
         mark: None,
         overlays: Vec::new(),
+        pictures: crate::picture_zoom::Pictures::default(),
+        placed: Vec::new(),
         fails: Vec::new(),
         desktop: None,
         no_broadcast: false,
@@ -15308,6 +15354,23 @@ impl Window {
             }
             pane.mark = mark;
         }
+        pane.pictures.prune(&pane.grid);
+        let placed = pane.placed_pictures(self.dpi);
+        if placed != pane.placed {
+            // Drawn over freshly painted rows only, as the overlays.
+            let (_, oy) = pane.origin(self.dpi);
+            let ch = pane.metrics.height.max(1) as f32;
+            let last = pane.grid.rows().saturating_sub(1);
+            for p in pane.placed.iter().chain(&placed) {
+                // The outline reaches a pixel past the picture.
+                let first = ((p.top - 2.0 - oy as f32) / ch).floor().max(0.0) as usize;
+                let end = ((p.bottom + 1.0 - oy as f32) / ch).floor().max(0.0) as usize;
+                for y in first.min(last)..=end.min(last) {
+                    pane.grid.mark_dirty(y);
+                }
+            }
+            pane.placed = placed;
+        }
         let fails = pane.fail_marks(self.dpi);
         if fails != pane.fails {
             let (_, oy) = pane.origin(self.dpi);
@@ -16442,6 +16505,7 @@ impl Window {
                 image: p.image(),
                 ligatures: self.settings.font_ligatures,
                 overlays: &p.overlays,
+                placed: &p.placed,
             });
         }
         // Port-forward previews, over their panes' top right corner.
@@ -16460,6 +16524,7 @@ impl Window {
                 image: None,
                 ligatures: false,
                 overlays: &[],
+                placed: &[],
             });
         }
         if let Some(s) = self.areas.strip {
@@ -16474,6 +16539,7 @@ impl Window {
                 image: None,
                 ligatures: false,
                 overlays: &[],
+                placed: &[],
             });
         }
         if let Some(s) = self.areas.status {
@@ -16488,6 +16554,7 @@ impl Window {
                 image: None,
                 ligatures: false,
                 overlays: &[],
+                placed: &[],
             });
         }
         if let Some(s) = self.areas.side {
@@ -16502,6 +16569,7 @@ impl Window {
                 image: None,
                 ligatures: false,
                 overlays: &[],
+                placed: &[],
             });
         }
         let result = self.renderer.draw(&views, &fills, self.dpi);
@@ -16978,6 +17046,18 @@ impl Window {
         };
         if p.term.search_active() {
             return self.search_key(id, vk, mods);
+        }
+        // Esc ends a picture's selection (its zoom stays), and goes no
+        // further.
+        if vk == VK_ESCAPE
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.shift
+            && p.pictures.selected.take().is_some()
+        {
+            drop_pending_char(self.hwnd);
+            self.refresh(id);
+            return KeyOutcome::Handled;
         }
         if self.replay_key(id, vk, mods) {
             drop_pending_char(self.hwnd);
@@ -22668,7 +22748,30 @@ impl Window {
         let copy_on_select = self.settings.copy_on_select;
         let right_click_paste = self.settings.right_click_paste;
         let hwnd = self.hwnd;
+        let dpi = self.dpi;
+        // A click in one pane ends a picture's selection in the others.
+        if down && button == MouseButton::Left {
+            let others: Vec<PaneId> = self
+                .panes
+                .iter_mut()
+                .filter(|(other, p)| **other != id && p.pictures.selected.is_some())
+                .map(|(other, p)| {
+                    p.pictures.selected = None;
+                    *other
+                })
+                .collect();
+            for other in others {
+                self.refresh(other);
+            }
+        }
         let p = self.panes.get_mut(&id)?;
+        // The picture under the pointer: a zoomed one where it is drawn.
+        let pic = if down {
+            p.picture_key_at(dpi, (x, y), (col, row))
+        } else {
+            None
+        };
+        let picture = pic.and_then(|k| p.grid.picture(k).cloned());
         if !down {
             capture(hwnd, false);
             if self.mouse.reporting == Some(button) {
@@ -22702,7 +22805,7 @@ impl Window {
         match button {
             MouseButton::Left => {
                 if mods.ctrl
-                    && let Some(picture) = p.term.picture_at(col, row)
+                    && let Some(picture) = picture.clone().or_else(|| p.term.picture_at(col, row))
                 {
                     return Some(Command::OpenPicture(picture));
                 }
@@ -22722,6 +22825,28 @@ impl Window {
                     _ => 1,
                 };
                 self.mouse.last_click = Some((now, (col, row), count));
+                // A click on a picture selects it (Ctrl+wheel then zooms
+                // it); a click anywhere else ends that.
+                if p.pictures.selected != pic {
+                    p.pictures.selected = pic;
+                    self.refresh(id);
+                }
+                let p = self.panes.get_mut(&id)?;
+                // A double click on a picture shows it enlarged in a
+                // window of its own, instead of selecting a word.
+                if count == 2
+                    && let Some(picture) = picture
+                {
+                    p.term.select_clear();
+                    self.mouse.selecting = false;
+                    self.mouse.last_click = None;
+                    // The enlarged picture takes the mouse, button up
+                    // and all.
+                    self.mouse.pane = None;
+                    capture(hwnd, false);
+                    self.refresh(id);
+                    return Some(Command::ShowPicture(picture));
+                }
                 let kind = match count {
                     2 => SelectionKind::Word,
                     3 => SelectionKind::Line,
@@ -22732,12 +22857,55 @@ impl Window {
                 self.mouse.selecting = true;
                 self.refresh(id);
             }
+            // A right click on a picture: a menu to save it, rather than
+            // a paste.
+            MouseButton::Right if picture.is_some() => {
+                let picture = picture?;
+                if p.pictures.selected != pic {
+                    p.pictures.selected = pic;
+                    self.refresh(id);
+                }
+                self.mouse.pane = None;
+                capture(hwnd, false);
+                return Some(Command::PictureMenu(picture));
+            }
             MouseButton::Right if right_click_paste => {
                 return Some(Command::Id(cmd::PASTE));
             }
             _ => {}
         }
         None
+    }
+
+    /// Zooms pane `id`'s selected picture by `factor` about `point`
+    /// (window pixels; its middle when none); a factor of 0 puts it back
+    /// over its cells. False when no picture is selected or none of its
+    /// cells is on the screen, so the text size changes instead.
+    fn zoom_picture(&mut self, id: PaneId, factor: f32, point: Option<(i32, i32)>) -> bool {
+        let dpi = self.dpi;
+        let Some(p) = self.panes.get_mut(&id) else {
+            return false;
+        };
+        let Some(key) = p.pictures.selected else {
+            return false;
+        };
+        let cell = (p.metrics.width.max(1), p.metrics.height.max(1));
+        let Some(natural) = crate::picture_zoom::natural(&p.grid, key, p.origin(dpi), cell) else {
+            return false;
+        };
+        let zoom = p.pictures.zoom(key);
+        let zoom = if factor <= 0.0 {
+            crate::picture_zoom::Zoom::default()
+        } else {
+            let at = point.map_or_else(
+                || zoom.placed(natural).centre(),
+                |(x, y)| (x as f32, y as f32),
+            );
+            zoom.by(factor, natural, at)
+        };
+        p.pictures.set_zoom(key, zoom);
+        self.refresh(id);
+        true
     }
 
     fn on_wheel(&mut self, delta: i16, screen: (i32, i32), mods: Mods) -> Option<Command> {
@@ -22785,6 +22953,12 @@ impl Window {
         };
         if mods.ctrl {
             self.focus_pane(id);
+            // A selected picture zooms, about the pointer; otherwise the
+            // text size changes.
+            let factor = crate::picture_zoom::PER_LINE.powi(lines);
+            if self.zoom_picture(id, factor, Some((pt.x, pt.y))) {
+                return None;
+            }
             let cmd = if delta > 0 {
                 cmd::ZOOM_IN
             } else {
@@ -23802,6 +23976,29 @@ impl Window {
                 }
                 self.update_menu_checks();
                 self.refresh_chrome();
+            }
+            cmd::ZOOM_IN | cmd::ZOOM_OUT | cmd::ZOOM_RESET
+                if self
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|p| p.pictures.selected.is_some()) =>
+            {
+                // A selected picture takes the zoom keys, about its middle.
+                let step = crate::picture_zoom::PER_KEY;
+                let done = match id {
+                    cmd::ZOOM_IN => self.zoom_picture(pane, step, None),
+                    cmd::ZOOM_OUT => self.zoom_picture(pane, 1.0 / step, None),
+                    _ => self.zoom_picture(pane, 0.0, None),
+                };
+                if !done {
+                    let font = self.panes.get(&pane)?.font.clone();
+                    let font = match id {
+                        cmd::ZOOM_IN => font.zoomed(1),
+                        cmd::ZOOM_OUT => font.zoomed(-1),
+                        _ => FontSpec::new(&font.family, FontSpec::DEFAULT_PT),
+                    };
+                    self.set_font(pane, font);
+                }
             }
             cmd::ZOOM_IN | cmd::ZOOM_OUT | cmd::ZOOM_RESET => {
                 let font = self.panes.get(&pane)?.font.clone();
@@ -26841,6 +27038,11 @@ enum Command {
     OpenLink(String),
     /// Ctrl+click on a picture the host printed: open it full size.
     OpenPicture(ferossh_render::Picture),
+    /// Double click on a picture: show it enlarged in a window of its
+    /// own, which a left click closes.
+    ShowPicture(ferossh_render::Picture),
+    /// Right click on a picture: a menu to show or save it.
+    PictureMenu(ferossh_render::Picture),
     /// A port-forward preview's address, forwarded here: opened in the
     /// browser without asking, as the user just clicked for it.
     OpenPreview(String),
@@ -30417,26 +30619,19 @@ fn run_command(hwnd: HWND, command: Command) {
                 dialog(hwnd, &text, MB_OK | MB_ICONWARNING);
             }
         },
-        Command::OpenPicture(picture) => match crate::picture_file::write(&picture) {
-            // SAFETY: a PNG FeroSSH just wrote, handed to the default
-            // picture viewer.
-            Ok(path) => unsafe {
-                ShellExecuteW(
-                    Some(hwnd),
-                    w!("open"),
-                    &HSTRING::from(path.as_os_str()),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
-            },
-            Err(e) => {
-                dialog(
-                    hwnd,
-                    &format!("FeroSSH could not save the picture to open it: {e}"),
-                    MB_OK | MB_ICONWARNING,
-                );
+        Command::OpenPicture(picture) => crate::picture_popup::open_in_viewer(hwnd, &picture),
+        Command::ShowPicture(picture) => crate::picture_popup::show(hwnd, picture),
+        Command::PictureMenu(picture) => match crate::picture_popup::menu(hwnd) {
+            Some(crate::picture_popup::Choice::Enlarge) => {
+                crate::picture_popup::show(hwnd, picture)
             }
+            Some(crate::picture_popup::Choice::SaveAs) => {
+                crate::picture_popup::save_as(hwnd, &picture)
+            }
+            Some(crate::picture_popup::Choice::Viewer) => {
+                crate::picture_popup::open_in_viewer(hwnd, &picture);
+            }
+            None => {}
         },
         Command::UpdateTitle => {
             with_window(|w| w.update_title());

@@ -193,6 +193,10 @@ mod pattern;
 mod peer_owner;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod picture_file;
+#[cfg(windows)]
+mod picture_popup;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod picture_zoom;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pipes;
 #[cfg_attr(not(windows), allow(dead_code))]
