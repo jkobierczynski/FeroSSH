@@ -214,7 +214,10 @@ impl Palette {
 /// not stand out (light and grey strips): at least 3:1, as a graphic.
 /// When even `text` falls short (system colours can be close), black or
 /// white, whichever stands out more.
-fn attention_colour(bg: Rgb, text: Rgb) -> Rgb {
+///
+/// Also the ring around a pane that wants the user, there on the pane's
+/// background with its text colour.
+pub fn attention_colour(bg: Rgb, text: Rgb) -> Rgb {
     let mut amount = 0.0_f32;
     let mut c = AMBER;
     while amount < 1.0 && contrast(c, bg) < MARK_CONTRAST {
@@ -428,6 +431,14 @@ mod tests {
         let (bg, text) = (Rgb::new(0x88, 0x88, 0x88), Rgb::new(0x99, 0x99, 0x99));
         let c = contrast(attention_colour(bg, text), bg);
         assert!(c >= MARK_CONTRAST, "{c:.2}");
+        // The ring around a pane, on each terminal theme's background.
+        for theme in Theme::builtin() {
+            let c = contrast(
+                attention_colour(theme.background, theme.foreground),
+                theme.background,
+            );
+            assert!(c >= MARK_CONTRAST, "pane ring on {}: {c:.3}", theme.name);
+        }
     }
 
     #[test]

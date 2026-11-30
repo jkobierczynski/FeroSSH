@@ -466,6 +466,8 @@ const KEY_DEFAULTS: &[KeyDefault] = {
         // scripts go back with `@pane last`.
         d(cmd::LAST_PANE, Always, &[]),
         d(cmd::LAST_PANE_PASTE, Always, &[]),
+        d(cmd::NEXT_WAITING, Always, &["Ctrl+Shift+G"]),
+        d(cmd::NOTIFY_LIST, Always, &["Ctrl+Shift+O"]),
         d(cmd::RESIZE, Split, &["Alt+Shift+Left"]),
         d(cmd::RESIZE + 1, Split, &["Alt+Shift+Right"]),
         d(cmd::RESIZE + 2, Split, &["Alt+Shift+Up"]),
@@ -494,6 +496,7 @@ fn bindable(id: u32) -> bool {
         cmd::WSL_OPEN..cmd::WSL_END,
         cmd::WORKTREE_START..cmd::WORKTREE_END,
         cmd::EXISTING_START..cmd::EXISTING_END,
+        cmd::NOTIFY_ITEM..cmd::NOTIFY_END,
         cmd::FONT..cmd::COPY,
         cmd::REMOTE_APP_CLIP..cmd::REMOTE_APP_CLIP_LAST + 1,
         cmd::DESKTOP_CLIP..cmd::DESKTOP_CLIP_LAST + 1,
@@ -754,6 +757,15 @@ mod cmd {
     /// paste: the pane focused before this one, in any tab.
     pub const LAST_PANE: u32 = 714;
     pub const LAST_PANE_PASTE: u32 = 715;
+    /// Window > Go to the next pane that wants you.
+    pub const NEXT_WAITING: u32 = 716;
+    /// Window > Recent notifications...: a menu of them at the pane.
+    pub const NOTIFY_LIST: u32 = 717;
+    /// Its Clear this list.
+    pub const NOTIFY_CLEAR: u32 = 718;
+    /// Its notifications, newest first (`attention::MAX_HISTORY` of them).
+    pub const NOTIFY_ITEM: u32 = 1220;
+    pub const NOTIFY_END: u32 = 1250;
     /// Plus 0-3: left, right, up, down.
     pub const RESIZE: u32 = 720;
     pub const BROADCAST_TAB: u32 = 730;
@@ -1615,6 +1627,12 @@ struct Window {
     /// The panes of the notifications asked for and not on screen yet,
     /// oldest first; Windows shows them one after the other.
     toast_queue: VecDeque<PaneId>,
+    /// Window > Recent notifications: what asked for attention lately.
+    notes: crate::attention::History<PaneId>,
+    /// The panes the last frame drew a ring around because they want the
+    /// user: when that changes, everything redraws (the ring sits in
+    /// the pane's padding, which only a full frame paints over).
+    ringed: Vec<PaneId>,
     /// The WSL distros File > Open WSL listed when it last opened, in its
     /// order.
     wsl_distros: Vec<crate::wsl::Distro>,
@@ -3245,6 +3263,8 @@ fn create_and_run(launch: Launch, theme: Option<String>) -> Result<()> {
                 toast_pane: None,
                 agent_states: Vec::new(),
                 toast_queue: VecDeque::new(),
+                notes: crate::attention::History::default(),
+                ringed: Vec::new(),
                 wsl_distros: Vec::new(),
                 retries: HashMap::new(),
                 login_alone: HashSet::new(),
@@ -4039,6 +4059,16 @@ fn build_menu() -> Result<HMENU> {
             window,
             cmd::LAST_PANE_PASTE,
             "Back to the last pane and pa&ste",
+        )?;
+        item(
+            window,
+            cmd::NEXT_WAITING,
+            "&Go to the next pane that wants you\tCtrl+Shift+G",
+        )?;
+        item(
+            window,
+            cmd::NOTIFY_LIST,
+            "Recent &notifications...\tCtrl+Shift+O",
         )?;
         separator(window)?;
         for (i, (name, key)) in names.iter().zip(keys).enumerate() {
@@ -14588,6 +14618,16 @@ impl Window {
             return false;
         }
         let now = Instant::now();
+        let Some(label) = self.panes.get(&id).map(Pane::label) else {
+            return false;
+        };
+        let (_, _, _, hour, minute, _) = local_time();
+        self.notes.push(
+            id,
+            format!("{hour:02}:{minute:02}"),
+            &crate::attention::heading(what.as_deref(), &label),
+            &body,
+        );
         let Some(p) = self.panes.get_mut(&id) else {
             return false;
         };
@@ -15471,6 +15511,11 @@ impl Window {
     /// Redraws the tab strip and side pane grids, and repaints the menu
     /// bar and tools pane when the window's colours change.
     fn refresh_chrome(&mut self) {
+        // A pane's ring came or went (it wants the user, or no longer):
+        // with the tab strip hidden nothing else would repaint it.
+        if self.ringed_panes() != self.ringed {
+            self.request_full_redraw();
+        }
         ui_theme::apply(self.hwnd, self.ui_colours());
         rail::set_look(self.rail_look());
         self.sync_conn_view();
@@ -15814,6 +15859,15 @@ impl Window {
         {
             frame(p.rect, g, p.theme.cursor, &mut out);
         }
+        // A pane that wants the user gets a ring in the tab's attention
+        // colour, over the focus or broadcast frame: in a tab of several
+        // panes it says which one asks.
+        for id in self.ringed_panes() {
+            if let Some(p) = self.panes.get(&id) {
+                let colour = tabstrip::attention_colour(p.theme.background, p.theme.foreground);
+                frame(p.rect, 2 * g, colour, &mut out);
+            }
+        }
         for id in self.visible_ids() {
             if let Some(p) = self.panes.get(&id)
                 && let Some(m) = p.scroll_mark(self.dpi)
@@ -15833,6 +15887,40 @@ impl Window {
             }
         }
         out
+    }
+
+    /// Window > Recent notifications...: its menu, at the top left of the
+    /// focused pane. `idle` when Go to the next pane that wants you found
+    /// none: the menu says so first.
+    fn notes_menu(&self, idle: bool) -> Command {
+        let items = self
+            .notes
+            .newest_first()
+            .map(|n| {
+                let open = self.panes.contains_key(&n.pane);
+                let waiting = self.panes.get(&n.pane).is_some_and(|p| p.attention);
+                (n.label(waiting, open), open)
+            })
+            .collect();
+        let pad = padding(self.dpi);
+        let (x, y) = self
+            .panes
+            .get(&self.focused_id())
+            .map_or((pad, pad), |p| (p.rect.x + pad, p.rect.y + pad));
+        let mut at = POINT { x, y };
+        // SAFETY: a plain conversion for our own window.
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut at);
+        }
+        Command::NotesMenu { at, items, idle }
+    }
+
+    /// The panes on screen that want the user, ringed by [`Self::fills`].
+    fn ringed_panes(&self) -> Vec<PaneId> {
+        self.visible_ids()
+            .into_iter()
+            .filter(|id| self.panes.get(id).is_some_and(|p| p.attention))
+            .collect()
     }
 
     /// The tab strip's shapes: the active tab's background above and below
@@ -15907,6 +15995,13 @@ impl Window {
 
     fn paint(&mut self, update: RECT) {
         self.place_previews();
+        let ringed = self.ringed_panes();
+        if ringed != self.ringed {
+            // A ring came or went: a full frame draws it or paints over it,
+            // and the whole window must show that frame.
+            self.ringed = ringed;
+            self.request_full_redraw();
+        }
         // Rows Windows wants repainted (e.g. after a restore) join the
         // grids' own dirty rows; anything outside a pane's rows means
         // everything.
@@ -22284,6 +22379,27 @@ impl Window {
                 self.settings.recent.clear();
                 self.save_settings();
             }
+            cmd::NEXT_WAITING => {
+                let waiting = self
+                    .panes
+                    .iter()
+                    .filter(|(_, p)| p.attention)
+                    .map(|(&id, p)| (id, p.attention_since));
+                match crate::attention::next_waiting(waiting, pane) {
+                    Some(next) => return self.live_action(Some(LiveAction::Show(next))),
+                    // Nobody waits: what asked lately, to go back to.
+                    None => return Some(self.notes_menu(true)),
+                }
+            }
+            cmd::NOTIFY_LIST => return Some(self.notes_menu(false)),
+            cmd::NOTIFY_CLEAR => self.notes.clear(),
+            id if (cmd::NOTIFY_ITEM..cmd::NOTIFY_END).contains(&id) => {
+                let note = self.notes.get((id - cmd::NOTIFY_ITEM) as usize)?;
+                let target = note.pane;
+                if self.panes.contains_key(&target) {
+                    return self.live_action(Some(LiveAction::Show(target)));
+                }
+            }
             id if (cmd::WORKSPACE_OPEN..cmd::WORKSPACE_END).contains(&id) => {
                 let name = self
                     .workspace_names
@@ -26215,6 +26331,14 @@ enum Command {
     },
     /// Session > Coding agents > Start <agent> in an existing worktree:
     /// the repository's worktrees to pick from.
+    /// Window > Recent notifications...: a menu of them at screen point
+    /// `at`, newest first, each with whether its pane is still open.
+    NotesMenu {
+        at: POINT,
+        items: Vec<(String, bool)>,
+        /// Opened because no pane wants the user: it says so first.
+        idle: bool,
+    },
     PickWorktree {
         pane: PaneId,
         command: String,
@@ -26975,6 +27099,62 @@ fn host_file(host: &str) -> String {
 /// Session > Coding agents > Start <agent> in an existing worktree: a
 /// menu at the mouse of the repository's worktrees `list`, by branch and
 /// folder; the one picked, if any.
+/// Window > Recent notifications...: the notifications as a menu at `at`
+/// (newest first; those whose pane closed are greyed), then Clear this
+/// list; with `idle`, first a line saying no pane wants the user. The
+/// command picked, if any.
+fn notes_menu(hwnd: HWND, at: POINT, items: &[(String, bool)], idle: bool) -> Option<u32> {
+    // SAFETY: a popup menu of our own on our window, destroyed after use.
+    // TPM_RETURNCMD returns the picked id, 0 for none.
+    let picked = unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        if idle {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                w!("No pane wants you now. Lately:"),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        if items.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("No notifications yet"));
+        }
+        for (id, (label, open)) in (cmd::NOTIFY_ITEM..cmd::NOTIFY_END).zip(items) {
+            let flags = if *open {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, flags, id as usize, &HSTRING::from(label.as_str()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let clear = if items.is_empty() {
+            MF_STRING | MF_GRAYED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            clear,
+            cmd::NOTIFY_CLEAR as usize,
+            w!("&Clear this list"),
+        );
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            at.x,
+            at.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        u32::try_from(chosen.0).unwrap_or(0)
+    };
+    (picked != 0).then_some(picked)
+}
+
 fn pick_worktree(
     hwnd: HWND,
     command: &str,
@@ -30289,6 +30469,11 @@ fn run_command(hwnd: HWND, command: Command) {
                 run_command(hwnd, next);
             }
         }
+        Command::NotesMenu { at, items, idle } => {
+            if let Some(id) = notes_menu(hwnd, at, &items, idle) {
+                run_command(hwnd, Command::Id(id));
+            }
+        }
         Command::PickWorktree {
             pane,
             command,
@@ -32592,6 +32777,14 @@ mod tests {
             Some(cmd::PALETTE)
         );
         assert_eq!(shortcut(&keys, a, ctrl, true, true), None);
+    }
+
+    #[test]
+    fn recent_notifications_have_an_id_each() {
+        let ids = (cmd::NOTIFY_END - cmd::NOTIFY_ITEM) as usize;
+        assert!(ids >= crate::attention::MAX_HISTORY);
+        assert!(!bindable(cmd::NOTIFY_ITEM));
+        assert!(bindable(cmd::NEXT_WAITING) && bindable(cmd::NOTIFY_LIST));
     }
 
     #[test]
