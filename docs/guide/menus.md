@@ -127,6 +127,8 @@ Font, theme and text size apply to the focused pane only. Session > Save font an
 | Focus pane left, right, up, down | Alt+arrows | Moves the focus to the pane in that direction. |
 | Back to the last pane | | Moves the focus back to the pane focused before this one, in this tab or another; again goes back and forth between the two. Greyed when that pane has closed or is hidden. |
 | Back to the last pane and paste | | The same, then pastes the clipboard there as Ctrl+Shift+V does (with its checks and broadcast). Copy with Ctrl+Shift+C in one pane, then press it to paste into the pane you came from. |
+| Go to the next pane that wants you | Ctrl+Shift+G | Goes to the pane that has waited longest for you (an amber ring and ◆ tab badge, see [Notifications when a pane wants you](everyday-use.md#notifications-coding-agents-and-long-jobs)), in any tab. When none waits, opens Recent notifications instead. |
+| Recent notifications... | Ctrl+Shift+O | A menu of the last 30 notifications, newest first: the time, the pane and the message, with a dot while that pane still wants you. Pick one to go to its pane; panes that closed are greyed. Clear this list empties it. Kept until FeroSSH closes. |
 | Grow pane left, right, up, down | Alt+Shift+arrows | Moves the focused pane's edge that way. |
 | Broadcast input to this tab's panes | Ctrl+Shift+B | What you type and paste goes to every pane of the tab (see [Broadcast input](everyday-use.md#broadcast-input)). |
 | Broadcast input to all tabs | | The same, to every pane in every tab. |

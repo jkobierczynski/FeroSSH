@@ -5,6 +5,7 @@
 //! Platform-neutral: the window feeds it times and decides what to show;
 //! [`crate::toast`] puts the Windows notification up.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Output that stops for this long has gone quiet.
@@ -148,6 +149,121 @@ pub fn heading(what: Option<&str>, pane: &str) -> String {
     }
 }
 
+/// How many notifications Window > Recent notifications keeps.
+pub const MAX_HISTORY: usize = 30;
+/// The longest text of one, in characters, as the menu shows it.
+const MAX_NOTE: usize = 90;
+
+/// A notification as Window > Recent notifications lists it: what went
+/// up (or would have, with FeroSSH in front), for which pane, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note<K> {
+    pub pane: K,
+    /// The local time, `14:05`.
+    pub at: String,
+    /// Its heading and the first line of its text.
+    pub text: String,
+    /// How many times in a row it came (a bell that keeps ringing).
+    pub count: u32,
+}
+
+/// The recent notifications, newest last; at most [`MAX_HISTORY`].
+#[derive(Clone, Debug)]
+pub struct History<K> {
+    notes: VecDeque<Note<K>>,
+}
+
+impl<K> Default for History<K> {
+    fn default() -> Self {
+        Self {
+            notes: VecDeque::new(),
+        }
+    }
+}
+
+impl<K: Copy + Eq> History<K> {
+    /// Pane `pane` asked for attention at `at` with `heading` and `body`.
+    /// The same again from the same pane, right after, only counts up.
+    pub fn push(&mut self, pane: K, at: String, heading: &str, body: &str) {
+        let first = body.lines().map(str::trim).find(|l| !l.is_empty());
+        let text = match first {
+            Some(line) => format!("{heading}: {line}"),
+            None => heading.to_owned(),
+        };
+        let text = crate::tabstrip::fit(&text, MAX_NOTE);
+        if let Some(last) = self.notes.back_mut()
+            && last.pane == pane
+            && last.text == text
+        {
+            last.count = last.count.saturating_add(1);
+            last.at = at;
+            return;
+        }
+        if self.notes.len() >= MAX_HISTORY {
+            self.notes.pop_front();
+        }
+        self.notes.push_back(Note {
+            pane,
+            at,
+            text,
+            count: 1,
+        });
+    }
+
+    /// Newest first, as the menu lists them.
+    pub fn newest_first(&self) -> impl Iterator<Item = &Note<K>> {
+        self.notes.iter().rev()
+    }
+
+    /// The `i`th in [`Self::newest_first`].
+    pub fn get(&self, i: usize) -> Option<&Note<K>> {
+        self.notes
+            .len()
+            .checked_sub(i + 1)
+            .and_then(|j| self.notes.get(j))
+    }
+
+    pub fn clear(&mut self) {
+        self.notes.clear();
+    }
+}
+
+impl<K> Note<K> {
+    /// Its menu item: a dot while its pane still wants the user, the
+    /// time, the text, `(3x)` for repeats, and `(closed)` once its pane
+    /// is gone. `&` doubled, as a menu reads it as an access key.
+    pub fn label(&self, waiting: bool, open: bool) -> String {
+        let mut s = String::new();
+        s.push_str(if waiting { "\u{25cf} " } else { "    " });
+        s.push_str(&self.at);
+        s.push_str("  ");
+        s.push_str(&self.text.replace('&', "&&"));
+        if self.count > 1 {
+            s.push_str(&format!(" ({}x)", self.count));
+        }
+        if !open {
+            s.push_str(" (closed)");
+        }
+        s
+    }
+}
+
+/// The pane Window > Go to the next pane that wants you goes to: of
+/// `waiting` (each pane that wants the user, with when it began to), the
+/// one that has waited longest, not counting `current`, the one the user
+/// is in.
+pub fn next_waiting<K: Copy + Eq>(
+    waiting: impl IntoIterator<Item = (K, Option<Instant>)>,
+    current: K,
+) -> Option<K> {
+    waiting
+        .into_iter()
+        .filter(|&(k, _)| k != current)
+        // `None` (no time kept) sorts first: it has waited longest.
+        .min_by_key(|&(_, since)| since)
+        .map(|(k, _)| k)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +354,69 @@ mod tests {
         assert_eq!(heading(Some("Codex"), "web-1"), "web-1 · Codex");
         assert_eq!(heading(None, "web-1"), "web-1");
         assert_eq!(heading(Some(""), "web-1"), "web-1");
+    }
+
+    #[test]
+    fn history_counts_repeats_and_keeps_the_newest() {
+        let mut h = History::default();
+        h.push(1u32, "10:00".into(), "web1", "The bell rang.");
+        h.push(1, "10:01".into(), "web1", "The bell rang.");
+        h.push(
+            2,
+            "10:02".into(),
+            "db · claude",
+            "\n  Needs your input\nmore",
+        );
+        assert_eq!(h.newest_first().count(), 2);
+        assert_eq!(
+            h.get(0).map(|n| n.text.as_str()),
+            Some("db · claude: Needs your input")
+        );
+        assert_eq!(
+            h.get(1).map(|n| (n.count, n.at.as_str())),
+            Some((2, "10:01"))
+        );
+        assert_eq!(h.get(1).map(|n| n.pane), Some(1));
+        assert_eq!(h.get(2), None);
+        for i in 0..MAX_HISTORY + 5 {
+            h.push(3, "11:00".into(), &format!("n{i}"), "");
+        }
+        assert_eq!(h.newest_first().count(), MAX_HISTORY);
+        assert_eq!(h.get(0).map(|n| n.text.as_str()), Some("n34"));
+        h.clear();
+        assert_eq!(h.newest_first().count(), 0);
+    }
+
+    #[test]
+    fn note_labels_escape_ampersands_and_say_what_changed() {
+        let mut h = History::default();
+        h.push(1u32, "09:15".into(), "a&b", "x");
+        h.push(1, "09:16".into(), "a&b", "x");
+        assert_eq!(
+            h.get(0).map(|n| n.label(true, true)).as_deref(),
+            Some("\u{25cf} 09:16  a&&b: x (2x)")
+        );
+        assert_eq!(
+            h.get(0).map(|n| n.label(false, false)).as_deref(),
+            Some("    09:16  a&&b: x (2x) (closed)")
+        );
+        let long = "y".repeat(300);
+        h.push(2, "09:17".into(), "h", &long);
+        assert!(h.get(0).is_some_and(|n| n.text.chars().count() <= MAX_NOTE));
+    }
+
+    #[test]
+    fn next_waiting_is_the_one_waiting_longest_but_not_this_one() {
+        let t0 = Instant::now();
+        let waiting = [
+            (1u32, Some(at(t0, 5))),
+            (2, Some(at(t0, 1))),
+            (3, Some(at(t0, 3))),
+        ];
+        assert_eq!(next_waiting(waiting, 9), Some(2));
+        assert_eq!(next_waiting(waiting, 2), Some(3));
+        assert_eq!(next_waiting([(4u32, None), (2, Some(t0))], 9), Some(4));
+        assert_eq!(next_waiting([(2u32, Some(t0))], 2), None);
+        assert_eq!(next_waiting(Vec::<(u32, Option<Instant>)>::new(), 1), None);
     }
 }
