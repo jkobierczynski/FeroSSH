@@ -956,7 +956,15 @@ Each picture is decoded by FeroSSH's own small decoders, in safe Rust and fuzz-t
 | Jump to the previous / next command | Ctrl+Shift+Up / Ctrl+Shift+Down (needs [shell integration](#shell-integration-prompt-marks)) |
 | Select or copy a command's output | Edit > Select command output, Edit > Copy last command's output (same) |
 
-While you are scrolled back, a thin bar at the right edge shows where you are. Move the mouse to a pane's right edge and a see-through scroll bar comes up: drag its thumb through the scrollback (down to the bottom to follow the output again), or click above or below the thumb to turn a page. It goes again when the mouse leaves the edge. Edit > Copy on select and Edit > Right-click pastes turn on the PuTTY habits. Scrollback is 10,000 lines unless you change it (`Scrollback`); Edit > Clear scrollback forgets it.
+While you are scrolled back, a thin bar at the right edge shows where you are. Move the mouse to a pane's right edge and a see-through scroll bar comes up: drag its thumb through the scrollback (down to the bottom to follow the output again), or hold the left button on the track above or below the thumb: the view glides there (the thumb's middle to the mouse) over two seconds, slow at the start and end, and stops where it got to when you let go. It goes again when the mouse leaves the edge. Edit > Copy on select and Edit > Right-click pastes turn on the PuTTY habits. Scrollback is 10,000 lines unless you change it (`Scrollback`); Edit > Clear scrollback forgets it.
+
+### Word wrap
+
+Window > Word wrap in this pane turns wrapping off (and on again) for the focused pane only; every pane starts with it on. With it off, a line longer than the pane stays on one row instead of going on to the next, which keeps long log lines, tables and `ps` output readable. The host is still told the pane's width, so programs format their output as before; only the lines they print longer than that stay whole, up to 512 characters (the rest is cut).
+
+Move the mouse to the pane's bottom edge and a see-through scroll bar comes up when a line in view is longer than the pane: drag its thumb across, or hold the left button on the track to glide there, as with the scroll bar at the right edge. Shift+wheel and a sideways wheel (tilting it, or two fingers sideways on a touchpad) scroll across too. Typing scrolls back to the cursor.
+
+Full-screen programs (vim, less, htop, mc) keep wrapping as they expect while they are on screen. A command you type that is longer than the pane does not show right while wrapping is off, as in PuTTY with auto wrap off: the shell expects the line to wrap. Turning wrapping on again wraps the long lines, those printed while it was off too. Local shells cannot turn it off: Windows' console host lays out their rows itself. A pane with wrapping off keeps 512 characters a line in its scrollback, so it uses more memory.
 
 ## Shell integration (prompt marks)
 

@@ -123,6 +123,7 @@ Font, theme and text size apply to the focused pane only. Session > Save font an
 | Move pane to its own tab | | Takes the focused pane out of its tab into a new one. |
 | Hide pane (keeps running) | Ctrl+Shift+H | Takes the focused pane out of the tabs without closing it; the session runs on and the Session manager lists it as hidden, to show it again. Not for tmux sessions in tmux's own layout. |
 | Show last hidden pane | | Puts the pane hidden last back where it was. |
+| Word wrap in this pane | | On (a check mark, the default): long lines wrap onto the next row. Off for the focused pane only: a line longer than the pane stays one row (up to 512 characters, the rest is cut), and a see-through scroll bar along the pane's bottom, shown while the mouse is near that edge, scrolls across; so do Shift+wheel and a sideways wheel. Typing brings the cursor back into view. Full-screen programs (vim, less, htop) still wrap as they expect. Greyed for local shells, where Windows' console host lays the rows out itself. See [Word wrap](everyday-use.md#word-wrap). |
 | Join tab into the tab before it | Ctrl+Shift+J | Puts this tab's panes into the tab to its left. |
 | Focus pane left, right, up, down | Alt+arrows | Moves the focus to the pane in that direction. |
 | Back to the last pane | | Moves the focus back to the pane focused before this one, in this tab or another; again goes back and forth between the two. Greyed when that pane has closed or is hidden. |

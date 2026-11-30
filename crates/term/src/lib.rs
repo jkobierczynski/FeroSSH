@@ -48,6 +48,6 @@ pub use sanitize::{
     Paste, check_link, clipboard_preview, prepare_paste, sanitize_title, text_link,
 };
 pub use terminal::{
-    Action, CommandEnd, CommandStatus, InputLine, InputMark, MAX_COLS, MAX_ROWS, SelectionKind,
-    Settings, Terminal,
+    Action, CommandEnd, CommandStatus, InputLine, InputMark, MAX_COLS, MAX_ROWS, NO_WRAP_COLS,
+    SelectionKind, Settings, Terminal,
 };

@@ -4,7 +4,8 @@
 //! replies to the host must be plain ASCII escape sequences, never echoes
 //! of host-chosen text. Half the runs also watch for a stop pattern and
 //! highlight keywords, which count and hold lines as output scrolls, and
-//! half have the kitty keyboard protocol on.
+//! half have the kitty keyboard protocol on. Word wrap goes off and on
+//! between pieces too.
 
 #![no_main]
 
@@ -96,6 +97,12 @@ fuzz_target!(|data: &[u8]| {
                 }
                 let _ = t.failed_rows();
                 let _ = t.last_command();
+            }
+            8 => {
+                // Word wrap off and on, and scrolling across long lines.
+                t.set_wrap(chunk[0] & 1 == 0);
+                t.scroll_columns(i32::from(chunk[0] as i8));
+                let _ = t.line_width();
             }
             _ => {}
         }

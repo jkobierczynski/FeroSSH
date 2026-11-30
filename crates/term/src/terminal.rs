@@ -16,7 +16,7 @@ use alacritty_terminal::term::{
 };
 use alacritty_terminal::vte::ansi::{
     Color as TermColor, CursorShape as TermCursorShape, Handler, KeyboardModes, NamedColor,
-    Processor, Rgb as TermRgb,
+    NamedPrivateMode, Processor, Rgb as TermRgb,
 };
 use ferossh_render::{Cell, Color, Cursor, CursorShape, Flags, Grid, Rgb, Theme};
 
@@ -306,7 +306,25 @@ pub struct Terminal {
     images: Option<place::Images>,
     /// The shell's prompt and command marks (OSC 133).
     commands: commands::Commands,
+    /// Window > Wrap long lines. Off, the main screen's grid is
+    /// [`NO_WRAP_COLS`] wide (the host is still told the pane's width) and
+    /// auto-wrap is held off there, so a long line stays one row that the
+    /// view scrolls across. Full-screen programs on the alternate screen
+    /// get a grid as wide as the pane and the wrapping they ask for.
+    wrap: bool,
+    /// Auto-wrap is off because `wrap` is, not because the host turned it
+    /// off: it goes back on with `wrap` or the alternate screen.
+    wrap_held: bool,
+    /// The pane's width in cells, which the host is told; the grid is
+    /// wider while wrapping is off.
+    view_cols: usize,
+    /// How many columns the view is scrolled right, while wrapping is off.
+    hscroll: usize,
 }
+
+/// How wide a line can get with wrapping off: the rest is cut. Each line
+/// of the scrollback then takes this many cells.
+pub const NO_WRAP_COLS: usize = 512;
 
 impl std::fmt::Debug for Terminal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -351,6 +369,129 @@ impl Terminal {
             fed: 0,
             images: settings.images.then(place::Images::default),
             commands: commands::Commands::default(),
+            wrap: true,
+            wrap_held: false,
+            view_cols: size.cols,
+            hscroll: 0,
+        }
+    }
+
+    /// Whether long lines wrap onto the next row (on unless
+    /// [`Self::set_wrap`] turned it off).
+    pub fn wraps(&self) -> bool {
+        self.wrap
+    }
+
+    /// Turns wrapping long lines on or off for this pane. Off, a line
+    /// longer than the pane stays one row, which [`Self::scroll_columns`]
+    /// moves across; on again, long lines wrap (the ones from while it
+    /// was off too). The host is told the pane's width either way.
+    pub fn set_wrap(&mut self, on: bool) {
+        if self.wrap != on {
+            self.wrap = on;
+            self.fit_grid();
+        }
+    }
+
+    /// How wide the grid should be now: wider than the pane only while
+    /// wrapping is off and the main screen is up.
+    fn grid_cols(&self) -> usize {
+        if self.wrap || self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.view_cols
+        } else {
+            self.view_cols.max(NO_WRAP_COLS)
+        }
+    }
+
+    /// Sizes the grid for the wrap setting and the screen up, and keeps
+    /// auto-wrap off while wrapping is off on the main screen (putting it
+    /// back on after, if it was held off here). Lines reflow as on any
+    /// resize.
+    fn fit_grid(&mut self) {
+        let cols = self.grid_cols();
+        if cols != self.term.columns() {
+            self.term.resize(grid_size(cols, self.rows()));
+            self.after_resize();
+        }
+        let wrapping = self.term.mode().contains(TermMode::LINE_WRAP);
+        if cols > self.view_cols {
+            if wrapping {
+                self.term
+                    .unset_private_mode(NamedPrivateMode::LineWrap.into());
+            }
+            self.wrap_held = true;
+        } else if self.wrap_held {
+            self.wrap_held = false;
+            if !wrapping {
+                self.term
+                    .set_private_mode(NamedPrivateMode::LineWrap.into());
+            }
+        }
+        self.hscroll = self.hscroll.min(cols - self.view_cols);
+    }
+
+    /// How far the view is scrolled right, in columns (0 unless wrapping
+    /// is off).
+    pub fn hscroll(&self) -> usize {
+        self.hscroll
+    }
+
+    /// How wide the lines in view are, in columns: at least the pane's
+    /// width, and wider only while wrapping is off and a line in view (or
+    /// the view itself) reaches past the pane's right edge.
+    pub fn line_width(&self) -> usize {
+        use alacritty_terminal::grid::GridCell;
+        let cols = self.term.columns();
+        if cols <= self.view_cols {
+            return self.view_cols;
+        }
+        let grid = self.term.grid();
+        let offset = grid.display_offset() as i32;
+        let mut widest = self.view_cols.max(self.hscroll + self.view_cols);
+        for y in 0..self.rows() as i32 {
+            let row = &grid[Line(y - offset)];
+            if let Some(end) = (widest..cols).rev().find(|&x| !row[Column(x)].is_empty()) {
+                widest = end + 1;
+            }
+        }
+        widest.min(cols)
+    }
+
+    /// Scrolls the view `cols` columns right (left when negative), within
+    /// the lines in view. Does nothing while long lines wrap.
+    pub fn scroll_columns(&mut self, cols: i32) {
+        let room = self.line_width() - self.view_cols;
+        let to = (self.hscroll as i64 + i64::from(cols)).clamp(0, room as i64);
+        self.hscroll = to as usize;
+    }
+
+    /// Scrolls the view right to column `col` (as far as the lines go).
+    pub fn set_hscroll(&mut self, col: usize) {
+        let room = self.line_width() - self.view_cols;
+        self.hscroll = col.min(room);
+    }
+
+    /// Scrolls the view across so that column `col` shows, if it does not.
+    fn reveal_column(&mut self, col: usize) {
+        if col < self.hscroll {
+            self.hscroll = col;
+        } else if col >= self.hscroll + self.view_cols {
+            self.hscroll = col + 1 - self.view_cols;
+        }
+        self.hscroll = self.hscroll.min(self.term.columns() - self.view_cols);
+    }
+
+    /// Scrolls the view across to the cursor, for typing: the view goes
+    /// back to the left edge when the cursor fits there.
+    pub fn reveal_cursor(&mut self) {
+        if self.hscroll == 0 {
+            return;
+        }
+        let col = self.term.grid().cursor.point.column.0;
+        if col < self.view_cols {
+            self.hscroll = 0;
+        } else {
+            self.reveal_column(col);
         }
     }
 
@@ -482,8 +623,10 @@ impl Terminal {
         self.cell_px = (clamp(width), clamp(height));
     }
 
+    /// The pane's width in cells, as the host is told it. With wrapping
+    /// off the grid is wider (see [`Self::wraps`]).
     pub fn cols(&self) -> usize {
-        self.term.columns()
+        self.view_cols
     }
 
     pub fn rows(&self) -> usize {
@@ -493,13 +636,20 @@ impl Terminal {
     /// Resizes the screen; lines reflow and the scrollback is kept.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let size = grid_size(cols, rows);
-        if size.cols != self.cols() || size.rows != self.rows() {
+        self.view_cols = size.cols;
+        let size = grid_size(self.grid_cols(), rows);
+        if size.cols != self.term.columns() || size.rows != self.rows() {
             self.term.resize(size);
-            self.drop_lone_spacers();
-            self.rescan_from_cursor();
-            if let Some(s) = &mut self.search {
-                s.found = None;
-            }
+            self.after_resize();
+        }
+        self.fit_grid();
+    }
+
+    fn after_resize(&mut self) {
+        self.drop_lone_spacers();
+        self.rescan_from_cursor();
+        if let Some(s) = &mut self.search {
+            s.found = None;
         }
     }
 
@@ -650,7 +800,12 @@ impl Terminal {
             if let Some(piece) = bytes.get(start..end).filter(|p| !p.is_empty()) {
                 let queued = self.events.0.borrow().len();
                 if self.stop.is_some() {
-                    let ends = watch_parts(piece, self.cols(), self.rows(), &mut self.scroll_scan);
+                    let ends = watch_parts(
+                        piece,
+                        self.term.columns(),
+                        self.rows(),
+                        &mut self.scroll_scan,
+                    );
                     let mut from = 0;
                     for to in ends {
                         if let Some(part) = piece.get(from..to).filter(|p| !p.is_empty()) {
@@ -675,6 +830,7 @@ impl Terminal {
     fn repair(&mut self) {
         self.clamp_view();
         self.drop_lone_spacers();
+        self.fit_grid();
     }
 
     /// Keeps a scrolled-back view inside the history. alacritty_terminal
@@ -1065,6 +1221,11 @@ impl Terminal {
         if lines == 0 {
             return None;
         }
+        if mods.shift && self.term.columns() > self.view_cols {
+            // Wrapping is off: Shift+wheel scrolls across, up to the left.
+            self.scroll_columns(lines.saturating_mul(-2));
+            return None;
+        }
         let up = lines > 0;
         let count = lines.unsigned_abs() as usize;
         let mode = self.mode();
@@ -1156,7 +1317,7 @@ impl Terminal {
     }
 
     fn grid_point(&self, col: usize, row: usize) -> Point {
-        let col = col.min(self.cols() - 1);
+        let col = (col.min(self.cols() - 1) + self.hscroll).min(self.term.columns() - 1);
         let row = row.min(self.rows() - 1);
         viewport_to_point(self.display_offset(), Point::new(row, Column(col)))
     }
@@ -1737,6 +1898,7 @@ impl Terminal {
                 sel.update(*m.end(), Side::Right);
                 self.term.selection = Some(sel);
                 self.centre_line(m.start().line);
+                self.reveal_column(m.start().column.0);
             }
             None => self.term.selection = None,
         }
@@ -1770,9 +1932,14 @@ impl Terminal {
             let line = Line(y as i32 - offset as i32);
             let row = &self.term.grid()[line];
             let placeholders = self.placeholders(line);
-            for x in 0..cols {
+            for x in (0..cols).map(|x| x + self.hscroll) {
                 let cell = &row[Column(x)];
                 let mut out = convert_cell(cell, colors);
+                if x == self.hscroll && x > 0 && cell.flags.contains(TermFlags::WIDE_CHAR_SPACER) {
+                    // The left half of a wide character is out of view.
+                    out.ch = ' ';
+                    out.flags.remove(Flags::WIDE_SPACER);
+                }
                 let placeholder = placeholders
                     .as_ref()
                     .and_then(|p| p.get(x).copied().flatten());
@@ -1800,7 +1967,7 @@ impl Terminal {
             }
             if let Some(s) = selection {
                 for (x, out) in row_cells.iter_mut().enumerate() {
-                    if s.contains(Point::new(line, Column(x))) {
+                    if s.contains(Point::new(line, Column(x + self.hscroll))) {
                         toggle(&mut out.flags, Flags::INVERSE);
                     }
                 }
@@ -1836,8 +2003,14 @@ impl Terminal {
             TermCursorShape::Underline => CursorShape::Underline,
             TermCursorShape::Beam => CursorShape::Beam,
         };
+        // Off to the side while the view is scrolled across: not drawn.
+        let x = at
+            .column
+            .0
+            .checked_sub(self.hscroll)
+            .filter(|&x| x < cols)?;
         Some(Cursor {
-            x: at.column.0.min(cols - 1),
+            x,
             y: at.line.min(rows - 1),
             shape,
         })
