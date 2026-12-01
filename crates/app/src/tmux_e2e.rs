@@ -24,8 +24,14 @@ use std::time::{Duration, Instant};
 use ferossh_tmuxcc::saved::Look;
 use ferossh_tmuxcc::{MIN_VERSION, Version, WINDOW_SIZES_VERSION};
 
+use ferossh_ipc::Message;
+use ferossh_zmodem::session::Step;
+
 use crate::layout::{Dir, PaneId as Native, Workspace};
+use crate::ssh::Effect;
 use crate::tmux::{Action, Mode, Tmux};
+use crate::tmux_zmodem::{CHANNEL, Engines};
+use crate::zmodem::Transfer;
 
 /// One tmux server for the test, on its own socket.
 struct Server {
@@ -59,6 +65,10 @@ struct Harness {
     crowded: Vec<Crowded>,
     /// Everything tmux sent, for a failing test to show.
     seen: Vec<u8>,
+    /// The ZMODEM engines every pane's output passes, as in the window.
+    zmodem: Engines,
+    /// What the engines said about transfers, by pane.
+    zmodem_said: Vec<(Native, Message)>,
 }
 
 impl Drop for Harness {
@@ -175,6 +185,8 @@ impl Harness {
             notices: Vec::new(),
             crowded: Vec::new(),
             seen: Vec::new(),
+            zmodem: Engines::default(),
+            zmodem_said: Vec::new(),
         };
         prep(&mut h.tmux);
         // What `tmux -CC` writes before its first line.
@@ -202,9 +214,8 @@ impl Harness {
                     }
                 }
                 Action::Feed { native, bytes } => {
-                    if let Some(p) = self.panes.get_mut(&native) {
-                        p.1.extend_from_slice(&bytes);
-                    }
+                    let step = self.zmodem.output(native, &bytes, Instant::now());
+                    self.zmodem_step(native, step);
                 }
                 Action::Resize { native, cols, rows } => {
                     if let Some(p) = self.panes.get_mut(&native) {
@@ -236,6 +247,66 @@ impl Harness {
         let _ = self.stdin.flush();
     }
 
+    /// Carries out what pane `native`'s ZMODEM engine decided, as
+    /// `Window::run_tmux_zmodem` does.
+    fn zmodem_step(&mut self, native: Native, step: Step) {
+        for msg in step.ui {
+            match msg {
+                Message::Data { bytes, .. } => {
+                    if let Some(p) = self.panes.get_mut(&native) {
+                        p.1.extend_from_slice(&bytes);
+                    }
+                }
+                msg => self.zmodem_said.push((native, msg)),
+            }
+        }
+        if !step.server.is_empty() {
+            let actions = self.tmux.input_raw(native, &step.server);
+            self.apply(actions);
+        }
+    }
+
+    /// The window's answers for pane `native`'s engine.
+    fn zmodem_effects(&mut self, native: Native, effects: Vec<Effect>) {
+        for e in effects {
+            if let Effect::Send(msg) = e
+                && let Some(step) = self.zmodem.answer(native, &msg, Instant::now())
+            {
+                self.zmodem_step(native, step);
+            }
+        }
+    }
+
+    /// Runs a ZMODEM transfer in pane `native` to its end, with the
+    /// window's side `transfer`; returns how it ended ("" when well).
+    fn zmodem_transfer(&mut self, native: Native, mut transfer: Transfer) -> String {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            for (pane, msg) in std::mem::take(&mut self.zmodem_said) {
+                assert_eq!(pane, native);
+                let ended = match &msg {
+                    Message::ZmodemEnd { error, .. } => Some(error.clone()),
+                    _ => None,
+                };
+                let (effects, over) = transfer.on_worker(msg);
+                self.zmodem_effects(native, effects);
+                if let Some(error) = ended {
+                    assert!(over);
+                    return error;
+                }
+            }
+            assert!(Instant::now() < end, "the transfer timed out");
+            for (pane, step) in self.zmodem.tick(Instant::now()) {
+                self.zmodem_step(pane, step);
+            }
+            if let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(20)) {
+                self.seen.extend_from_slice(&bytes);
+                let actions = self.tmux.feed(&mut self.ws, &bytes);
+                self.apply(actions);
+            }
+        }
+    }
+
     /// Feeds tmux's output until `done` holds.
     fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
@@ -250,6 +321,11 @@ impl Harness {
                     self.seen.extend_from_slice(&bytes);
                     let actions = self.tmux.feed(&mut self.ws, &bytes);
                     self.apply(actions);
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    for (pane, step) in self.zmodem.tick(Instant::now()) {
+                        self.zmodem_step(pane, step);
+                    }
                 }
                 // `tmux -C` ends without the string terminator `-CC`
                 // writes; add it.
@@ -1448,4 +1524,91 @@ fn real_tmux_window_names_given_elsewhere_name_the_tab() {
             ]
         )
     );
+}
+
+/// `sz` and `rz` in a tmux pane: tmux's control mode carries the pane's
+/// output escaped, so the window spots the transfer and runs it, with
+/// what goes to the server typed through `send-keys -H`. Both directions,
+/// with a file holding every byte value (ZMODEM's ZDLE among them) and
+/// one larger than a subpacket. Skipped without lrzsz.
+#[test]
+fn real_tmux_zmodem_sz_and_rz() {
+    if !tmux_available() {
+        return;
+    }
+    if std::env::var("FEROSSH_TMUX_CONTAINER").is_ok_and(|c| !c.is_empty()) {
+        // The files live on this side.
+        eprintln!("ZMODEM through tmux runs only against a local tmux");
+        return;
+    }
+    if !has_program("sz") || !has_program("rz") {
+        assert!(
+            std::env::var_os("FEROSSH_REQUIRE_LRZSZ").is_none(),
+            "FEROSSH_REQUIRE_LRZSZ is set but lrzsz is missing"
+        );
+        eprintln!("lrzsz not found; skipping");
+        return;
+    }
+    let server = Server {
+        socket: format!("ferossh-e2e-zm-{}", std::process::id()),
+    };
+    let dir = std::env::temp_dir().join(format!("ferossh-tmux-zm-{}", std::process::id()));
+    let remote = dir.join("remote");
+    let local = dir.join("local");
+    std::fs::create_dir_all(&remote).unwrap();
+    std::fs::create_dir_all(&local).unwrap();
+    let mut data: Vec<u8> = (0..=255u8).cycle().take(200_000).collect();
+    data.extend_from_slice(b"**\x18B00000000000000\r\x8a\x11 a start inside a file");
+    std::fs::write(remote.join("all.bin"), &data).unwrap();
+    std::fs::write(local.join("up.bin"), &data[..70_000]).unwrap();
+
+    let mut h = Harness::attach(&server, Mode::Ferossh);
+    h.until("the first pane", |h| h.shown() == 1 && !h.panes.is_empty());
+    let pane = h.ws.all_panes()[0];
+
+    // sz: the server sends, the window receives.
+    let typed = format!("cd {} && sz all.bin\r", remote.display());
+    let actions = h.tmux.input(pane, typed.as_bytes());
+    h.apply(actions);
+    h.until("sz to start", |h| {
+        h.zmodem_said
+            .iter()
+            .any(|(_, m)| matches!(m, Message::ZmodemStart { upload: false, .. }))
+    });
+    h.zmodem_said.clear();
+    assert!(
+        !h.text(pane).contains("B0000"),
+        "the start showed in the terminal"
+    );
+    let (transfer, effects) = Transfer::receive(CHANNEL, local.clone());
+    h.zmodem_effects(pane, effects);
+    let ended = h.zmodem_transfer(pane, transfer);
+    assert_eq!(ended, "", "sz failed");
+    assert_eq!(std::fs::read(local.join("all.bin")).unwrap(), data);
+    assert!(!h.zmodem.busy(pane));
+
+    // rz: the server receives, the window sends.
+    let actions = h.tmux.input(pane, b"rz\r");
+    h.apply(actions);
+    h.until("rz to start", |h| {
+        h.zmodem_said
+            .iter()
+            .any(|(_, m)| matches!(m, Message::ZmodemStart { upload: true, .. }))
+    });
+    h.zmodem_said.clear();
+    let (transfer, effects) = Transfer::send(CHANNEL, &[local.join("up.bin")]);
+    h.zmodem_effects(pane, effects);
+    let ended = h.zmodem_transfer(pane, transfer.unwrap());
+    assert_eq!(ended, "", "rz failed");
+    h.until("rz to write the file", |_| {
+        std::fs::read(remote.join("up.bin")).is_ok_and(|got| got == data[..70_000])
+    });
+
+    // The terminal works as before.
+    let actions = h.tmux.input(pane, b"echo after-$((6*7))\r");
+    h.apply(actions);
+    h.until("the shell after the transfers", |h| {
+        h.text(pane).contains("after-42")
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -182,6 +182,7 @@ use crate::telnet::{TelnetSession, TelnetTarget};
 use crate::theme_panel;
 use crate::tmux::{self, Mode as TmuxMode, Tmux};
 use crate::tmux_keys::{self, Action as TmuxKey};
+use crate::tmux_zmodem;
 use crate::toolpane::{self, RailItem};
 use crate::ui_colours::{self, UiColours};
 use crate::ui_theme;
@@ -210,6 +211,8 @@ const BAR_ZONE_DIP: i32 = 12;
 const GLIDE_TIME: Duration = Duration::from_secs(2);
 /// Steps the glide along, about 60 times a second.
 const TIMER_GLIDE: usize = 21;
+/// Wakes the ZMODEM engines of tmux panes ([`crate::tmux_zmodem`]).
+const TIMER_TMUX_ZMODEM: usize = 22;
 const GLIDE_TICK_MS: u32 = 16;
 /// `WM_MOUSELEAVE` (the windows crate keeps it with the controls).
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -2007,6 +2010,11 @@ struct Window {
     snippet_next: HashMap<PaneId, (u64, String, Vec<Step>)>,
     /// ZMODEM transfers running, by pane.
     zmodem: HashMap<PaneId, zmodem::Transfer>,
+    /// The ZMODEM engines of tmux panes, whose output the worker cannot
+    /// watch ([`crate::tmux_zmodem`]).
+    tmux_zmodem: tmux_zmodem::Engines,
+    /// Whether [`TIMER_TMUX_ZMODEM`] is set.
+    tmux_zmodem_timer: bool,
     /// Secrets for login scripts from password manager commands, as they
     /// finish.
     script_secrets: Arc<std::sync::Mutex<Vec<ScriptSecret>>>,
@@ -3574,6 +3582,8 @@ fn create_and_run(launch: Launch, theme: Option<String>) -> Result<()> {
                 scripts: HashMap::new(),
                 snippet_next: HashMap::new(),
                 zmodem: HashMap::new(),
+                tmux_zmodem: tmux_zmodem::Engines::default(),
+                tmux_zmodem_timer: false,
                 script_secrets: Arc::default(),
                 team_loaded: Arc::default(),
                 team_read: 0,
@@ -5016,11 +5026,9 @@ impl Window {
                     self.watch_agent(gateway, native);
                 }
                 tmux::Action::Feed { native, bytes } => {
-                    if let Some(p) = self.panes.get_mut(&native) {
-                        p.term.feed(&bytes);
-                    }
-                    self.log(native, &bytes);
-                    self.watch_output(native, &bytes);
+                    // ZMODEM first: the worker only sees tmux's protocol.
+                    let step = self.tmux_zmodem.output(native, &bytes, Instant::now());
+                    self.run_tmux_zmodem(gateway, native, step);
                 }
                 tmux::Action::Resize { native, cols, rows } => {
                     if let Some(p) = self.panes.get_mut(&native) {
@@ -5030,6 +5038,8 @@ impl Window {
                     }
                 }
                 tmux::Action::Remove { native } => {
+                    self.tmux_zmodem.remove(native);
+                    self.zmodem.remove(&native);
                     self.stop_log(native);
                     self.panes.remove(&native);
                     if self.mouse.pane == Some(native) {
@@ -9945,6 +9955,14 @@ impl Window {
             }
             match effect {
                 Effect::Send(msg) => {
+                    // A tmux pane's ZMODEM runs in the window.
+                    if let Some(Host::Tmux { gateway, .. }) = self.panes.get(&id).map(|p| &p.host) {
+                        let gateway = *gateway;
+                        if let Some(step) = self.tmux_zmodem.answer(id, &msg, Instant::now()) {
+                            self.run_tmux_zmodem(gateway, id, step);
+                        }
+                        continue;
+                    }
                     // Only to the worker of the login the channel is on.
                     let connection = match self.panes.get(&id).map(|p| &p.host) {
                         Some(Host::Ssh(s)) => s.worker_for(msg.channel()),
@@ -10411,6 +10429,75 @@ impl Window {
         self.apply(id, effects);
     }
 
+    /// Carries out what tmux pane `native`'s ZMODEM engine decided: its
+    /// output to the terminal, what it says about a transfer to
+    /// [`Self::on_zmodem`] (in the order it came), and its bytes for the
+    /// server to the pane through tmux.
+    fn run_tmux_zmodem(
+        &mut self,
+        gateway: PaneId,
+        native: PaneId,
+        step: ferossh_zmodem::session::Step,
+    ) {
+        for msg in step.ui {
+            match msg {
+                Message::Data { bytes, .. } => {
+                    if let Some(p) = self.panes.get_mut(&native) {
+                        p.term.feed(&bytes);
+                    }
+                    self.log(native, &bytes);
+                    self.watch_output(native, &bytes);
+                }
+                msg => self.on_zmodem(native, tmux_zmodem::CHANNEL, msg),
+            }
+        }
+        if !step.server.is_empty() {
+            let actions = self
+                .tmux
+                .get_mut(&gateway)
+                .map(|t| t.input_raw(native, &step.server))
+                .unwrap_or_default();
+            self.run_tmux(gateway, actions);
+        }
+        self.arm_tmux_zmodem();
+    }
+
+    /// Sets the timer for the tmux panes' ZMODEM engines, or stops it when
+    /// none waits.
+    fn arm_tmux_zmodem(&mut self) {
+        match self.tmux_zmodem.next_wait(Instant::now()) {
+            Some(wait) => {
+                let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: a timer on our own window.
+                unsafe { SetTimer(Some(self.hwnd), TIMER_TMUX_ZMODEM, ms, None) };
+                self.tmux_zmodem_timer = true;
+            }
+            None if self.tmux_zmodem_timer => {
+                // SAFETY: as above.
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_TMUX_ZMODEM);
+                }
+                self.tmux_zmodem_timer = false;
+            }
+            None => {}
+        }
+    }
+
+    /// The timer of the tmux panes' ZMODEM engines went off.
+    fn on_tmux_zmodem_timer(&mut self) {
+        // A pane that went without tmux saying so (its tab closed) takes
+        // its engine along.
+        let panes = &self.panes;
+        self.tmux_zmodem
+            .retain(|id| panes.get(&id).is_some_and(|p| p.gateway().is_some()));
+        for (native, step) in self.tmux_zmodem.tick(Instant::now()) {
+            if let Some(gateway) = self.panes.get(&native).and_then(Pane::gateway) {
+                self.run_tmux_zmodem(gateway, native, step);
+            }
+        }
+        self.arm_tmux_zmodem();
+    }
+
     /// The user picked `paths` (or nothing) for the server's `rz` in pane
     /// `pane`.
     /// The user's answer to the server's `sz` in pane `pane`: receive into
@@ -10419,6 +10506,9 @@ impl Window {
         let alive = match self.panes.get(&pane).map(|p| &p.host) {
             Some(Host::Ssh(s)) => s.channel == channel,
             Some(Host::Telnet(s)) => s.channel == channel,
+            Some(Host::Tmux { .. }) => {
+                channel == tmux_zmodem::CHANNEL && self.tmux_zmodem.busy(pane)
+            }
             _ => false,
         };
         if !alive || self.zmodem.contains_key(&pane) {
@@ -10440,6 +10530,9 @@ impl Window {
         let alive = match self.panes.get(&pane).map(|p| &p.host) {
             Some(Host::Ssh(s)) => s.channel == channel,
             Some(Host::Telnet(s)) => s.channel == channel,
+            Some(Host::Tmux { .. }) => {
+                channel == tmux_zmodem::CHANNEL && self.tmux_zmodem.busy(pane)
+            }
             _ => false,
         };
         if !alive {
@@ -11691,6 +11784,13 @@ impl Window {
     /// Sends the terminal's answers and other non-user bytes to the host.
     /// They never go into a local prompt.
     fn send(&mut self, id: PaneId, bytes: Vec<u8>) {
+        // A tmux pane's ZMODEM transfer takes the typing (Ctrl+C cancels).
+        if let Some(gateway) = self.panes.get(&id).and_then(Pane::gateway)
+            && let Some(step) = self.tmux_zmodem.typed(id, &bytes, Instant::now())
+        {
+            self.run_tmux_zmodem(gateway, id, step);
+            return;
+        }
         let bytes = self.escape_sent(id, bytes);
         if let Some(gateway) = self.panes.get(&id).and_then(Pane::gateway) {
             let actions = self
@@ -33036,6 +33136,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 for path in with_window(Window::on_edit_timer).unwrap_or_default() {
                     open_in_editor(hwnd, &path);
                 }
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_TMUX_ZMODEM => {
+                with_window(Window::on_tmux_zmodem_timer);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_TRANSFER => {

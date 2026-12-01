@@ -29,6 +29,7 @@ ferossh-tmuxcc.workspace = true
 ferossh-update.workspace = true
 ferossh-viewer = { workspace = true, optional = true }
 ferossh-worker.workspace = true
+ferossh-zmodem.workspace = true
 ferostream-client.workspace = true
 ferostream-proto.workspace = true
 # The forwarding engine's sockets; the worker already links tokio.
