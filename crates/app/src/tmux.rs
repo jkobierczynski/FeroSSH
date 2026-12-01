@@ -2834,6 +2834,23 @@ impl Tmux {
         out
     }
 
+    /// Writes `bytes` to native pane `native` exactly as they are: no
+    /// paste is looked for, for a ZMODEM transfer's binary data
+    /// ([`crate::tmux_zmodem`]). Nothing goes to a session watched
+    /// read-only.
+    pub fn input_raw(&mut self, native: Native, bytes: &[u8]) -> Vec<Action> {
+        let mut out = Vec::new();
+        if self.joined() == Some(false) {
+            return out;
+        }
+        if let Some(p) = self.pane_of(native) {
+            for line in command::send_keys(p, bytes) {
+                self.send(&line, Tag::Ignore, &mut out);
+            }
+        }
+        out
+    }
+
     /// Splits native pane `native`: a new window beside it in FeroSSH
     /// layout, a tmux split in tmux layout, in the pane's directory.
     pub fn split(&mut self, native: Native, dir: Dir) -> Vec<Action> {

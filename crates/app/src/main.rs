@@ -262,6 +262,8 @@ mod tmux_e2e;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod tmux_keys;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod tmux_zmodem;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod toolpane;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod ui_colours;

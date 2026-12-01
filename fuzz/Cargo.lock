@@ -1029,6 +1029,9 @@ dependencies = [
 [[package]]
 name = "ferossh-zmodem"
 version = "1.6.1"
+dependencies = [
+ "ferossh-ipc",
+]
 
 [[package]]
 name = "ff"
