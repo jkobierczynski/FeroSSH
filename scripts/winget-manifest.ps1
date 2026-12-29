@@ -78,6 +78,7 @@ PackageLocale: en-US
 Publisher: Jurgen Kobierczynski
 PublisherUrl: https://github.com/jkobierczynski
 PublisherSupportUrl: $repoUrl/issues
+PrivacyUrl: $repoUrl#code-signing
 Author: Jurgen Kobierczynski
 PackageName: FeroSSH
 PackageUrl: $repoUrl
